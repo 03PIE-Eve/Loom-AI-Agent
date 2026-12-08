@@ -6,7 +6,9 @@
 #include <loom_ai/preset_policies.hpp>
 #include <QHash>
 #include <QDir>
+#include <QDebug>
 #include <QJsonDocument>
+#include <QMap>
 #include <QStandardPaths>
 #include <QTimer>
 #include <optional>
@@ -42,11 +44,38 @@ struct Run {
     std::optional<Task> planningTask;
 };
 
+struct SelectedPreset {
+    bool materials = false;
+    bool strictText = false;
+    pr::CancellationToken lifetime;
+    std::optional<pr::ServiceRef<PlanningPort>> planner;
+    std::function<void(Orchestration&)> launch;
+};
+
+struct FrozenSkill {
+    QString label;
+    std::function<loom_ai::skills::Projection()> activate;
+};
+
 class Agent final : public AgentPort, public AgentPresetPort, public AgentPresetPoliciesPort {
 public:
-    Agent(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness, QString directory)
+    Agent(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness, QString directory,
+          loom_ai::skills::Catalog catalog)
         : model_(std::move(model)), harness_(std::move(harness)), workflowDirectory_(std::move(directory))
     {
+        for (const auto& diagnostic : catalog.diagnostics)
+            qWarning().noquote() << "Loom AI Agent Skills:" << QString::fromStdString(diagnostic);
+        for (auto& entry : catalog.entries) {
+            const auto& p = entry.advertised;
+            const auto version = QString::fromStdString(p.version);
+            const auto id = skillPresetId(QString::fromStdString(p.id), version, QString::fromStdString(p.activationHex),
+                                         QString::fromStdString(p.instructions));
+            if (id.isEmpty()) {
+                qWarning() << "Loom AI Agent Skills: projection has an invalid identity or instructions";
+                continue;
+            }
+            skills_.insert(id, {QString::fromStdString(p.title) + " (" + version + ")", std::move(entry.activate)});
+        }
         timer_.setInterval(15);
         QObject::connect(&timer_, &QTimer::timeout, &timer_, [this] { poll(); });
     }
@@ -54,6 +83,7 @@ public:
     void bindLifetime(pr::CancellationToken token) { lifetime_ = std::move(token); }
     void bindPlanning(std::optional<BoundPort<PlanningPort>> value) { planner_ = std::move(value); }
     void bindReview(std::optional<BoundPort<DelegatedReviewPort>> value) { review_ = std::move(value); }
+    void bindSkills(std::optional<BoundPort<SkillModelPort>> value) { skillModel_ = std::move(value); }
     void bindWorkflow(WorkflowPorts ports) { workflow_ = std::move(ports); }
     void unbindWorkflow() { workflow_.reset(); }
 
@@ -71,6 +101,8 @@ public:
             result.append({QStringLiteral("material-workflow"), QStringLiteral("读取资料并生成摘要")});
         if (available(review_))
             result.append({QStringLiteral("delegated-review"), QStringLiteral("委派文字审阅")});
+        if (available(skillModel_))
+            for (auto it = skills_.cbegin(); it != skills_.cend(); ++it) result.append({it.key(), it.value().label});
         return result;
     }
     QVector<AgentPresetPolicy> policies() const override
@@ -84,23 +116,11 @@ public:
     Task start(PresetRunInput selection, Delta delta, Update update, std::shared_ptr<AgentReply> reply) override
     {
         auto& input = selection.run;
-        const bool workflow = selection.presetId == QStringLiteral("material-workflow");
-        const bool materialTools = workflow || selection.presetId.isEmpty() || selection.presetId == QStringLiteral("materials");
-        const bool planning = selection.presetId == QStringLiteral("plan");
-        const bool delegated = selection.presetId == QStringLiteral("delegated-review");
-        const auto planner = planner_;
-        const auto workflowPorts = workflow_;
-        const auto review = review_;
-        if (workflow && !available(workflowPorts))
-            return pr::failedTask(makeError(ErrorCode::DependencyMissing, "Workflow services unavailable"));
-        if (planning && !available(planner))
-            return pr::failedTask(makeError(ErrorCode::DependencyMissing, "Planning service is unavailable"));
-        if (delegated && !available(review))
-            return pr::failedTask(makeError(ErrorCode::DependencyMissing, "Delegated review service unavailable"));
-        if (delegated && (!input.materialIds.isEmpty() || !input.snapshots.isEmpty()))
-            return pr::failedTask(makeError(ErrorCode::InvalidArgument, "Delegated review requires text alone"));
-        if (!materialTools && !planning && !delegated && selection.presetId != QStringLiteral("analysis"))
-            return pr::failedTask(makeError(ErrorCode::InvalidArgument, "Unknown Agent preset"));
+        const auto selected = select(selection.presetId);
+        if (!selected.hasValue()) return pr::failedTask(selected.error());
+        const auto& preset = selected.value();
+        if (preset.strictText && (!input.materialIds.isEmpty() || !input.snapshots.isEmpty()))
+            return pr::failedTask(makeError(ErrorCode::InvalidArgument, "This preset requires text alone"));
         if (retiring_ || lifetime_.isCancellationRequested())
             return pr::failedTask(makeError(ErrorCode::ServiceRetiring, "Agent is retiring"));
         if (input.runId.isEmpty() || !reply || input.prompt.trimmed().isEmpty())
@@ -110,13 +130,9 @@ public:
         if (input.cancel.isCancellationRequested())
             return pr::failedTask(cancelled());
         auto run = std::make_shared<Run>();
-        if (planning) {
-            run->plan = std::make_shared<PlanReply>();
-            run->presetBinding = planner->lifetime;
-        }
-        if (workflow) run->presetBinding = workflowPorts->lifetime;
-        if (delegated) run->presetBinding = review->lifetime;
-        if (!materialTools) {
+        run->presetBinding = preset.lifetime;
+        if (preset.planner) run->plan = std::make_shared<PlanReply>();
+        if (!preset.materials) {
             input.snapshots.clear();
             input.materialIds.clear();
         }
@@ -132,8 +148,8 @@ public:
             if (run->update)
                 run->update({"agent.preset", "agent_preset", selection.presetId.isEmpty() ? QStringLiteral("materials") : selection.presetId});
             if (stopping(*run)) finish(run, cancelled());
-            else if (planning) {
-                run->planningTask = planner->service.invoke([run](PlanningPort& service) {
+            else if (preset.planner) {
+                run->planningTask = preset.planner->invoke([run](PlanningPort& service) {
                     return service.plan(run->input.runId, run->input.cancel, run->plan);
                 });
             } else {
@@ -142,11 +158,9 @@ public:
                     return stop.isCancellationRequested() || caller.isCancellationRequested() ||
                            owner.isCancellationRequested() || preset.isCancellationRequested();
                 };
-                run->orchestration = std::make_unique<Orchestration>(model_, harness_, run->input, materialTools,
+                run->orchestration = std::make_unique<Orchestration>(model_, harness_, run->input, preset.materials,
                     std::move(run->delta), std::move(run->update), std::move(cancelled));
-                if (workflow) run->orchestration->startWorkflow(*workflowPorts, workflowDirectory_);
-                else if (delegated) run->orchestration->startDelegatedReview(review->service);
-                else run->orchestration->start();
+                preset.launch(*run->orchestration);
             }
         } catch (...) {
             finish(run, makeError(ErrorCode::CallbackFailed, "Agent startup callback failed"));
@@ -171,6 +185,46 @@ public:
 private:
     using Active = std::shared_ptr<Run>;
     static pr::ErrorInfo cancelled() { return makeError(ErrorCode::OperationCancelled, "Agent Run cancelled"); }
+
+    pr::Result<SelectedPreset> select(const QString& id) const
+    {
+        using Result = pr::Result<SelectedPreset>;
+        const auto missing = [] { return Result::failure(makeError(ErrorCode::DependencyMissing, "Preset service unavailable")); };
+        SelectedPreset preset;
+        if (id.isEmpty() || id == "materials" || id == "analysis") {
+            preset.materials = id != "analysis";
+            preset.launch = [](Orchestration& worker) { worker.start(); };
+        } else if (id == "plan") {
+            if (!available(planner_)) return missing();
+            preset.lifetime = planner_->lifetime;
+            preset.planner = planner_->service;
+        } else if (id == "material-workflow") {
+            if (!available(workflow_)) return missing();
+            preset.materials = true;
+            preset.lifetime = workflow_->lifetime;
+            preset.launch = [ports = *workflow_, directory = workflowDirectory_](Orchestration& worker) {
+                worker.startWorkflow(ports, directory);
+            };
+        } else if (id == "delegated-review") {
+            if (!available(review_)) return missing();
+            preset.strictText = true;
+            preset.lifetime = review_->lifetime;
+            preset.launch = [port = review_->service](Orchestration& worker) { worker.startDelegatedReview(port); };
+        } else if (isSkillPreset(id)) {
+            if (!available(skillModel_)) return missing();
+            auto skill = skills_.constFind(id);
+            if (skill == skills_.cend())
+                return Result::failure(makeError(ErrorCode::ConfigConflict, "Selected Skill revision is unavailable"));
+            preset.strictText = true;
+            preset.lifetime = skillModel_->lifetime;
+            preset.launch = [port = skillModel_->service, id, activate = skill->activate](Orchestration& worker) {
+                worker.startSkill(port, id, activate);
+            };
+        } else {
+            return Result::failure(makeError(ErrorCode::InvalidArgument, "Unknown Agent preset"));
+        }
+        return Result::success(std::move(preset));
+    }
 
     bool stopping(Run& run) const
     {
@@ -242,6 +296,8 @@ private:
     pr::ServiceRef<HarnessPort> harness_;
     std::optional<BoundPort<PlanningPort>> planner_;
     std::optional<BoundPort<DelegatedReviewPort>> review_;
+    std::optional<BoundPort<SkillModelPort>> skillModel_;
+    QMap<QString, FrozenSkill> skills_;
     QString workflowDirectory_;
     std::optional<WorkflowPorts> workflow_;
     QHash<QString, Active> runs_;
@@ -284,7 +340,11 @@ Task publishAgent(pr::Context context)
         const auto local = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
         if (!local.isEmpty()) directory = QDir(local).filePath(QStringLiteral("loom-ai-agent/workflows"));
     }
-    auto agent = std::make_shared<Agent>(model.value(), harness.value(), directory);
+    const auto skillDirectory = config.value("skillsDir");
+    if (!skillDirectory.isUndefined() && (!skillDirectory.isString() || skillDirectory.toString().isEmpty()))
+        qWarning() << "Loom AI Agent Skills: skillsDir must be an absolute local directory";
+    auto catalog = loom_ai::skills::loadCatalog(std::filesystem::path(skillDirectory.toString().toStdWString()));
+    auto agent = std::make_shared<Agent>(model.value(), harness.value(), directory, std::move(catalog));
     auto cleanup = context.effect([agent](pr::EffectSetupContext scope) {
         // Retirement signals the effect token before the Runtime waits for in-flight AgentPort calls.
         agent->bindLifetime(scope.cancellation());
@@ -302,6 +362,8 @@ Task publishAgent(pr::Context context)
     if (!bound.hasValue()) return pr::failedTask(bound.error());
     auto review = context.inject(optionalPreset(agent, delegatedReviewKey, &Agent::bindReview));
     if (!review.hasValue()) return pr::failedTask(review.error());
+    auto skills = context.inject(optionalPreset(agent, skillModelKey, &Agent::bindSkills));
+    if (!skills.hasValue()) return pr::failedTask(skills.error());
     pr::Runtime workflow([agent](pr::Context ctx) {
         const auto gateway = ctx.consume<WorkflowMaterialPort>({workflowMaterialKey});
         if (!gateway.hasValue()) return pr::failedTask(gateway.error());

@@ -20,3 +20,7 @@ add_test(NAME loom_ai.material_workflow_recovery COMMAND loom_ai_material_workfl
 add_executable(loom_ai_delegated_review_tests delegated_review_tests.cpp)
 target_link_libraries(loom_ai_delegated_review_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
 add_test(NAME loom_ai.delegated_review COMMAND loom_ai_delegated_review_tests)
+
+add_executable(loom_ai_skills_tests skills_tests.cpp)
+target_link_libraries(loom_ai_skills_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+add_test(NAME loom_ai.skills COMMAND loom_ai_skills_tests)

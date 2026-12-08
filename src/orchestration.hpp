@@ -2,6 +2,8 @@
 
 #include <loom_ai/ports.hpp>
 #include <loom_ai/delegated_review.hpp>
+#include <loom_ai/skills.hpp>
+#include "skills_catalog.hpp"
 #include <optional>
 
 struct WorkflowPorts;
@@ -17,6 +19,8 @@ public:
     void start();
     void startWorkflow(const WorkflowPorts&, const QString& directory);
     void startDelegatedReview(plugin_runtime::ServiceRef<loom_ai::ports::DelegatedReviewPort> gateway);
+    void startSkill(plugin_runtime::ServiceRef<loom_ai::ports::SkillModelPort> gateway, QString token,
+                    std::function<loom_ai::skills::Projection()> activate);
     bool answer(const QString& action, bool allow);
     std::optional<plugin_runtime::Result<loom_ai::ports::AgentReply>> poll();
 

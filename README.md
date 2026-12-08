@@ -6,7 +6,7 @@ Orchestrate conversation turns with Wuwe, using Loom's model and execution servi
 
 Wuwe 1.0.0 owns the model/tool loop. The independent Agent package links its C++20 implementation privately into the service DLL. Loom's model port supplies the approved provider and context, and the Harness port supplies tools and approvals. Qt service code and the installed business contracts continue to compile as C++17.
 
-The upstream SDK builds a single library that also integrates HTTP transports, optional SQLite storage, and document parsing. This plugin uses the runner, Planning and multi-agent team APIs with host-supplied adapters. Its pinned source archive supplies the upstream headers, JSON dependency and two compiled LLM support files that these APIs use. The normal Release preset builds them from source, using the same MSVC toolchain and dynamic CRT as the host. This keeps the plugin independently reproducible on an offline build machine. The archive and its regeneration instructions are in [third_party/wuwe](third_party/wuwe/UPSTREAM.md).
+This plugin uses Wuwe's runner, Planning, team runtime and Skills APIs with host-supplied adapters. Its pinned archive supplies the headers, JSON dependency, LLM support files and Skills source files. The normal Release preset builds them offline with the same MSVC toolchain and dynamic CRT as the host. The archive and its regeneration instructions are in [third_party/wuwe](third_party/wuwe/UPSTREAM.md).
 
 ## Run ownership
 
@@ -22,13 +22,19 @@ The Agent owns the preset catalog and selects the policy once when it accepts a 
 
 Contracts 1.1 adds the optional `loom.ai.agent.presets/v1` endpoint alongside `loom.ai.agent/v1`. Adding a virtual method to the existing interface or extending its by-value `RunInput` would change the binary contract. Both published ports call the same Agent run loop. Clients using the original port get the default materials policy. Clients with 1.1 can discover IDs and display labels, start a Run with an explicit ID, and answer approvals via the original port. With an older Agent, the LLM can still invoke the original port. A saved non-default choice requires the preset-aware endpoint.
 
-## Distribution
-
 The “委派文字审阅” preset appears when the LLM provides the delegated-review gateway. Wuwe assigns one child to review the user's current message. The LLM checks permission and supplies the fixed role and message. The timeline records the child's dispatch and successful completion. Cancelling a review or removing either service drains the child before the Agent releases the Run.
 
 The “读取资料并生成摘要” preset uses Wuwe Planning to read one selected document after approval and summarize it through the LLM gateway. It appears when the optional workflow and receipt services are available. An explicit retry for the same task reconciles any earlier read against Harness's journal. A confirmed read can be reused with the current model permission. An uncertain or refused read stops the workflow. Each task's checkpoint stores step state, receipt identity and digests. The Agent configuration can set an absolute `workflowDir`; the default is `loom-ai-agent/workflows` under the application's local data directory.
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.6 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+## Text Skills
+
+“结构化摘要 (1.0.0)” summarizes the current message. With a compatible LLM, it appears alongside any explicitly configured local Skills. Set the Agent instance's `skillsDir` to an absolute local drive folder containing trusted Skill packages. Each direct subfolder holds a Wuwe `skill.json` and the instruction files it declares. Each resource needs its exact raw UTF-8 byte count and SHA-256. The package may declare versioned dependencies on other admitted text Skills. Tool, capability and knowledge requirements, scripts and binary resources are rejected. Package errors are reported to the application log.
+
+Restart the Agent instance to load a changed catalog. The selection identifies the precise version, resolved packages and projected instructions. Re-select a changed Skill before sending another message. Each package may have eight text resources and a 16 KiB manifest. The catalog accepts 32 local packages, and a resolved instruction set occupies at most 24 KiB. [Wuwe manifest example](https://github.com/lkimuk/Wuwe/blob/v1.0.0/examples/skills/review/skill.json)
+
+## Distribution
+
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.7 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

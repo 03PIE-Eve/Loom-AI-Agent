@@ -277,20 +277,45 @@ struct Orchestration::State final : QObject {
         };
         hooks.review = [&](const std::string& id) {
             return onOwner([&] {
-                checkAdmission();
-                auto out = std::make_shared<AgentReply>();
-                return invoke([&] {
-                    return gateway.invoke([this, child = QString::fromStdString(id), out](DelegatedReviewPort& port) {
-                        return port.review(input.runId, child, input.cancel, stream(), out);
+                return textOnly([&](const auto& out) {
+                    return gateway.invoke([this, child = QString::fromStdString(id), out](DelegatedReviewPort& p) {
+                        return p.review(input.runId, child, input.cancel, stream(), out);
                     });
-                }, [out] {
-                    if (!out->references.isEmpty() || out->text.trimmed().isEmpty())
-                        throw PortFailure{pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid text review response")};
-                    return out->text.toStdString();
                 });
             }).get();
         };
         return dg::run(input.runId.toStdString(), delegatedReviewChildId(input.runId).toStdString(), hooks);
+    }
+
+    template<class Submit> std::future<std::string> textOnly(Submit submit)
+    {
+        checkAdmission();
+        auto out = std::make_shared<AgentReply>();
+        return invoke([&] { return submit(out); }, [out] {
+            if (!out->references.isEmpty() || out->text.trimmed().isEmpty())
+                throw PortFailure{pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid text-only response")};
+            return out->text.toStdString();
+        });
+    }
+
+    std::string runSkill(const pr::ServiceRef<SkillModelPort>& gateway, const QString& token,
+                         const std::function<loom_ai::skills::Projection()>& activate)
+    {
+        if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Skill Run cancelled");
+        const auto projection = activate();
+        const auto instructions = QString::fromStdString(projection.instructions);
+        if (skillPresetId(QString::fromStdString(projection.id), QString::fromStdString(projection.version),
+                          QString::fromStdString(projection.activationHex), instructions) != token)
+            throw PortFailure{pr::makeError(pr::ErrorCode::ConfigConflict, "Skill activation changed")};
+        return onOwner([&] {
+            checkAdmission();
+            if (update) update({"skill.activated", "skill_activated", token});
+            return textOnly([&](const auto& out) {
+                return gateway.invoke([this, token, instructions, out](SkillModelPort& port) {
+                    return port.generateWithSkill(input.runId, token, instructions, input.cancel, stream(), out);
+                });
+            });
+        }).get();
     }
 };
 
@@ -320,6 +345,15 @@ void Orchestration::startDelegatedReview(pr::ServiceRef<DelegatedReviewPort> gat
 {
     auto* state = state_.get();
     state->launch([state, gateway = std::move(gateway)] { return state->runDelegatedReview(gateway); });
+}
+
+void Orchestration::startSkill(pr::ServiceRef<SkillModelPort> gateway, QString token,
+                              std::function<loom_ai::skills::Projection()> activate)
+{
+    auto* state = state_.get();
+    state->launch([state, gateway = std::move(gateway), token = std::move(token), activate = std::move(activate)] {
+        return state->runSkill(gateway, token, activate);
+    });
 }
 
 bool Orchestration::answer(const QString& action, bool allow)
