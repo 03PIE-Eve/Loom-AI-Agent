@@ -17,6 +17,16 @@ using namespace loom_ai::ports;
 using pr::ErrorCode;
 using pr::makeError;
 
+template<class Port> struct BoundPort {
+    pr::ServiceRef<Port> service;
+    pr::CancellationToken lifetime;
+};
+
+template<class Binding> bool available(const std::optional<Binding>& binding)
+{
+    return binding && !binding->lifetime.isCancellationRequested();
+}
+
 struct Run {
     RunInput input;
     pr::CancellationToken caller;
@@ -42,12 +52,8 @@ public:
     }
 
     void bindLifetime(pr::CancellationToken token) { lifetime_ = std::move(token); }
-    void bindPlanning(pr::ServiceRef<PlanningPort> ref, pr::CancellationToken token)
-    {
-        planner_ = std::move(ref);
-        plannerLifetime_ = std::move(token);
-    }
-    void unbindPlanning() { planner_.reset(); }
+    void bindPlanning(std::optional<BoundPort<PlanningPort>> value) { planner_ = std::move(value); }
+    void bindReview(std::optional<BoundPort<DelegatedReviewPort>> value) { review_ = std::move(value); }
     void bindWorkflow(WorkflowPorts ports) { workflow_ = std::move(ports); }
     void unbindWorkflow() { workflow_.reset(); }
 
@@ -60,9 +66,11 @@ public:
     {
         QVector<AgentPreset> result{{QStringLiteral("materials"), QStringLiteral("读取所选资料")},
                                     {QStringLiteral("analysis"), QStringLiteral("只分析消息")}};
-        if (planner_ && !plannerLifetime_.isCancellationRequested()) result.append({QStringLiteral("plan"), QStringLiteral("制定计划")});
-        if (workflow_ && !workflow_->lifetime.isCancellationRequested())
+        if (available(planner_)) result.append({QStringLiteral("plan"), QStringLiteral("制定计划")});
+        if (available(workflow_))
             result.append({QStringLiteral("material-workflow"), QStringLiteral("读取资料并生成摘要")});
+        if (available(review_))
+            result.append({QStringLiteral("delegated-review"), QStringLiteral("委派文字审阅")});
         return result;
     }
     QVector<AgentPresetPolicy> policies() const override
@@ -79,13 +87,19 @@ public:
         const bool workflow = selection.presetId == QStringLiteral("material-workflow");
         const bool materialTools = workflow || selection.presetId.isEmpty() || selection.presetId == QStringLiteral("materials");
         const bool planning = selection.presetId == QStringLiteral("plan");
+        const bool delegated = selection.presetId == QStringLiteral("delegated-review");
         const auto planner = planner_;
         const auto workflowPorts = workflow_;
-        if (workflow && (!workflowPorts || workflowPorts->lifetime.isCancellationRequested()))
+        const auto review = review_;
+        if (workflow && !available(workflowPorts))
             return pr::failedTask(makeError(ErrorCode::DependencyMissing, "Workflow services unavailable"));
-        if (planning && (!planner_ || plannerLifetime_.isCancellationRequested()))
+        if (planning && !available(planner))
             return pr::failedTask(makeError(ErrorCode::DependencyMissing, "Planning service is unavailable"));
-        if (!materialTools && !planning && selection.presetId != QStringLiteral("analysis"))
+        if (delegated && !available(review))
+            return pr::failedTask(makeError(ErrorCode::DependencyMissing, "Delegated review service unavailable"));
+        if (delegated && (!input.materialIds.isEmpty() || !input.snapshots.isEmpty()))
+            return pr::failedTask(makeError(ErrorCode::InvalidArgument, "Delegated review requires text alone"));
+        if (!materialTools && !planning && !delegated && selection.presetId != QStringLiteral("analysis"))
             return pr::failedTask(makeError(ErrorCode::InvalidArgument, "Unknown Agent preset"));
         if (retiring_ || lifetime_.isCancellationRequested())
             return pr::failedTask(makeError(ErrorCode::ServiceRetiring, "Agent is retiring"));
@@ -98,9 +112,10 @@ public:
         auto run = std::make_shared<Run>();
         if (planning) {
             run->plan = std::make_shared<PlanReply>();
-            run->presetBinding = plannerLifetime_;
+            run->presetBinding = planner->lifetime;
         }
         if (workflow) run->presetBinding = workflowPorts->lifetime;
+        if (delegated) run->presetBinding = review->lifetime;
         if (!materialTools) {
             input.snapshots.clear();
             input.materialIds.clear();
@@ -118,7 +133,7 @@ public:
                 run->update({"agent.preset", "agent_preset", selection.presetId.isEmpty() ? QStringLiteral("materials") : selection.presetId});
             if (stopping(*run)) finish(run, cancelled());
             else if (planning) {
-                run->planningTask = planner->invoke([run](PlanningPort& service) {
+                run->planningTask = planner->service.invoke([run](PlanningPort& service) {
                     return service.plan(run->input.runId, run->input.cancel, run->plan);
                 });
             } else {
@@ -130,6 +145,7 @@ public:
                 run->orchestration = std::make_unique<Orchestration>(model_, harness_, run->input, materialTools,
                     std::move(run->delta), std::move(run->update), std::move(cancelled));
                 if (workflow) run->orchestration->startWorkflow(*workflowPorts, workflowDirectory_);
+                else if (delegated) run->orchestration->startDelegatedReview(review->service);
                 else run->orchestration->start();
             }
         } catch (...) {
@@ -224,16 +240,35 @@ private:
 
     pr::ServiceRef<ModelPort> model_;
     pr::ServiceRef<HarnessPort> harness_;
-    std::optional<pr::ServiceRef<PlanningPort>> planner_;
+    std::optional<BoundPort<PlanningPort>> planner_;
+    std::optional<BoundPort<DelegatedReviewPort>> review_;
     QString workflowDirectory_;
     std::optional<WorkflowPorts> workflow_;
-    pr::CancellationToken plannerLifetime_;
     QHash<QString, Active> runs_;
     QTimer timer_;
     pr::CancellationToken lifetime_;
     bool retiring_ = false;
     pr::Promise<void> drained_;
 };
+
+template<class Port>
+pr::Runtime optionalPreset(const std::shared_ptr<Agent>& agent, const char* key,
+                           void (Agent::*bind)(std::optional<BoundPort<Port>>))
+{
+    return pr::Runtime([agent, key, bind](pr::Context ctx) {
+        const auto service = ctx.consume<Port>({key});
+        if (!service.hasValue()) return pr::failedTask(service.error());
+        const auto binding = ctx.effect([agent, ref = service.value(), bind](pr::EffectSetupContext setup) {
+            (agent.get()->*bind)(BoundPort<Port>{ref, setup.cancellation()});
+            const auto cleanup = setup.addCleanup([agent, bind] {
+                (agent.get()->*bind)(std::nullopt);
+                return pr::completedTask();
+            });
+            return cleanup.hasValue() ? pr::completedTask() : pr::failedTask(cleanup.error());
+        }, key);
+        return binding.hasValue() ? binding.value().ready() : pr::failedTask(binding.error());
+    }, {pr::ServiceRequirement::of<Port>({key})});
+}
 
 Task publishAgent(pr::Context context)
 {
@@ -263,18 +298,10 @@ Task publishAgent(pr::Context context)
     if (!presetPort.hasValue()) return pr::failedTask(presetPort.error());
     auto policyPort = context.provide<AgentPresetPoliciesPort>({agentPresetPoliciesKey}, agent);
     if (!policyPort.hasValue()) return pr::failedTask(policyPort.error());
-    pr::Runtime planning([agent](pr::Context ctx) {
-        auto planner = ctx.consume<PlanningPort>({planningKey});
-        if (!planner.hasValue()) return pr::failedTask(planner.error());
-        auto binding = ctx.effect([agent, ref = planner.value()](pr::EffectSetupContext setup) {
-            agent->bindPlanning(ref, setup.cancellation());
-            auto cleanup = setup.addCleanup([agent] { agent->unbindPlanning(); return pr::completedTask(); });
-            return cleanup.hasValue() ? pr::completedTask() : pr::failedTask(cleanup.error());
-        }, "agent.planning");
-        return binding.hasValue() ? binding.value().ready() : pr::failedTask(binding.error());
-    }, {pr::ServiceRequirement::of<PlanningPort>({planningKey})});
-    auto bound = context.inject(planning);
+    auto bound = context.inject(optionalPreset(agent, planningKey, &Agent::bindPlanning));
     if (!bound.hasValue()) return pr::failedTask(bound.error());
+    auto review = context.inject(optionalPreset(agent, delegatedReviewKey, &Agent::bindReview));
+    if (!review.hasValue()) return pr::failedTask(review.error());
     pr::Runtime workflow([agent](pr::Context ctx) {
         const auto gateway = ctx.consume<WorkflowMaterialPort>({workflowMaterialKey});
         if (!gateway.hasValue()) return pr::failedTask(gateway.error());

@@ -1,4 +1,5 @@
 #include "material_workflow.hpp"
+#include "detached_worker.hpp"
 #include <wuwe/agent/planning/plan_runner.hpp>
 #include <wuwe/common/sha256.hpp>
 #ifndef NOMINMAX
@@ -210,47 +211,6 @@ void approvedRead(Store& store, const Scope& scope, const Hooks& hooks)
     if (!reconcile(store, scope, hooks)) throw Error(Code::Interrupted, "Harness has not confirmed the read");
 }
 
-// The pinned runner detaches each std::thread even on normal completion.
-// Its result future becomes ready before its final notify and C++ destructors.
-struct StepThreads {
-    std::array<Handle, 2> handles;
-    DWORD unretainedId = 0;
-    FILETIME unretainedCreation{};
-    void observe(std::size_t index)
-    {
-        auto& handle = handles.at(index);
-        HANDLE retained;
-        if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &retained,
-                             SYNCHRONIZE, FALSE, 0)) {
-            unretainedId = GetCurrentThreadId();
-            FILETIME exit, kernel, user;
-            GetThreadTimes(GetCurrentThread(), &unretainedCreation, &exit, &kernel, &user);
-            throw Error(Code::Storage, "Cannot retain workflow worker thread");
-        }
-        handle.value = retained;
-    }
-    ~StepThreads()
-    {
-        for (const auto& handle : handles)
-            if (handle.value != INVALID_HANDLE_VALUE) WaitForSingleObject(handle.value, INFINITE);
-        // A failed handle allocation still leaves Wuwe's detached worker to
-        // unwind. Reopen it or verify that this thread instance has exited.
-        while (unretainedId) {
-            HANDLE thread = OpenThread(SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, FALSE, unretainedId);
-            if (thread) {
-                FILETIME created, exit, kernel, user;
-                const bool known = GetThreadTimes(thread, &created, &exit, &kernel, &user);
-                if (!known || !(unretainedCreation.dwLowDateTime || unretainedCreation.dwHighDateTime) ||
-                    CompareFileTime(&unretainedCreation, &created) == 0)
-                    WaitForSingleObject(thread, INFINITE);
-                CloseHandle(thread);
-                break;
-            }
-            if (GetLastError() == ERROR_INVALID_PARAMETER) break;
-            Sleep(1);
-        }
-    }
-};
 } // namespace
 
 std::string run(const Scope& scope, const Hooks& hooks)
@@ -262,11 +222,12 @@ std::string run(const Scope& scope, const Hooks& hooks)
     Store store(scope);
     std::exception_ptr failure;
     std::string summary;
-    StepThreads threads;
+    std::array<DetachedWorker, 2> threads;
     const auto executor = std::make_shared<p::function_plan_executor>(
         [&](const p::plan_step& step, const p::plan_execution_context&) {
             try {
-                threads.observe(step.id == "read" ? 0 : 1);
+                if (!threads[step.id == "read" ? 0 : 1].retainCurrent())
+                    throw Error(Code::Storage, "Cannot retain workflow worker thread");
                 checkCancel(hooks);
                 progress(hooks, step.id, "started");
                 if (step.id == "read") {

@@ -16,3 +16,7 @@ target_include_directories(loom_ai_material_workflow_tests PRIVATE ../src)
 target_link_libraries(loom_ai_material_workflow_tests PRIVATE loom_ai_agent_engine Qt5::Core)
 target_compile_features(loom_ai_material_workflow_tests PRIVATE cxx_std_17)
 add_test(NAME loom_ai.material_workflow_recovery COMMAND loom_ai_material_workflow_tests)
+
+add_executable(loom_ai_delegated_review_tests delegated_review_tests.cpp)
+target_link_libraries(loom_ai_delegated_review_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+add_test(NAME loom_ai.delegated_review COMMAND loom_ai_delegated_review_tests)

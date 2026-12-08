@@ -1,4 +1,5 @@
 #include "orchestration.hpp"
+#include "delegated_review.hpp"
 #include "wuwe_engine.hpp"
 #include "workflow_ports.hpp"
 #include <QJsonDocument>
@@ -109,6 +110,11 @@ struct Orchestration::State final : QObject {
         notify(*settled);
     }
 
+    Delta stream()
+    {
+        return [this](const QString& text) { if (delta && !cancelled()) delta(text); };
+    }
+
     std::vector<engine::Tool> catalog()
     {
         checkAdmission();
@@ -141,9 +147,7 @@ struct Orchestration::State final : QObject {
         ModelStep request{input.runId, messages.array(), advertised, references, input.cancel};
         return invoke([&] {
             return model.invoke([this, request = std::move(request), output](ModelPort& port) mutable {
-                return port.generate(std::move(request), [this](const QString& text) {
-                    if (delta && !cancelled()) delta(text);
-                }, output);
+                return port.generate(std::move(request), stream(), output);
             });
         }, [output] {
             return engine::ModelReply{output->text.toStdString(),
@@ -236,9 +240,7 @@ struct Orchestration::State final : QObject {
                 return invoke([&] {
                     return ports.gateway.invoke([this, out, ticket](WorkflowMaterialPort& port) {
                         return port.summarize(input.runId, QString::fromStdString(ticket.runId),
-                            QString::fromStdString(ticket.actionId), [this](const QString& text) {
-                                if (delta && !cancelled()) delta(text);
-                            }, out);
+                            QString::fromStdString(ticket.actionId), stream(), out);
                     });
                 }, [this, out] {
                     if (out->references != input.materialIds)
@@ -258,6 +260,37 @@ struct Orchestration::State final : QObject {
             });
         };
         return wf::run(scope, hooks);
+    }
+
+    std::string runDelegatedReview(const pr::ServiceRef<DelegatedReviewPort>& gateway)
+    {
+        namespace dg = loom_ai::delegation;
+        dg::Hooks hooks;
+        hooks.cancelled = cancelled;
+        hooks.update = [&](dg::Event event, const std::string& id) {
+            onOwner([&] {
+                if (!update || cancelled()) return;
+                const auto child = QString::fromStdString(id);
+                if (event == dg::Event::Started) update({"delegation.started", "delegation_started", child});
+                else update({"delegation.completed", "delegation_completed", child});
+            });
+        };
+        hooks.review = [&](const std::string& id) {
+            return onOwner([&] {
+                checkAdmission();
+                auto out = std::make_shared<AgentReply>();
+                return invoke([&] {
+                    return gateway.invoke([this, child = QString::fromStdString(id), out](DelegatedReviewPort& port) {
+                        return port.review(input.runId, child, input.cancel, stream(), out);
+                    });
+                }, [out] {
+                    if (!out->references.isEmpty() || out->text.trimmed().isEmpty())
+                        throw PortFailure{pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid text review response")};
+                    return out->text.toStdString();
+                });
+            }).get();
+        };
+        return dg::run(input.runId.toStdString(), delegatedReviewChildId(input.runId).toStdString(), hooks);
     }
 };
 
@@ -281,6 +314,12 @@ void Orchestration::startWorkflow(const WorkflowPorts& ports, const QString& dir
 {
     auto* state = state_.get();
     state->launch([state, ports, directory] { return state->runWorkflow(ports, directory); });
+}
+
+void Orchestration::startDelegatedReview(pr::ServiceRef<DelegatedReviewPort> gateway)
+{
+    auto* state = state_.get();
+    state->launch([state, gateway = std::move(gateway)] { return state->runDelegatedReview(gateway); });
 }
 
 bool Orchestration::answer(const QString& action, bool allow)

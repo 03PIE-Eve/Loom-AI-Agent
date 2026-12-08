@@ -1,6 +1,7 @@
 #pragma once
 
 #include <loom_ai/ports.hpp>
+#include <loom_ai/delegated_review.hpp>
 #include <optional>
 
 struct WorkflowPorts;
@@ -15,6 +16,7 @@ public:
     ~Orchestration();
     void start();
     void startWorkflow(const WorkflowPorts&, const QString& directory);
+    void startDelegatedReview(plugin_runtime::ServiceRef<loom_ai::ports::DelegatedReviewPort> gateway);
     bool answer(const QString& action, bool allow);
     std::optional<plugin_runtime::Result<loom_ai::ports::AgentReply>> poll();
 
