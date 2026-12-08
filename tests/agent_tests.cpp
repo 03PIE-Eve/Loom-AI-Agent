@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include <loom_ai/agent_presets.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -28,9 +29,16 @@ public:
     bool repeat = false;
     bool badTool = false;
     int calls = 0;
+    bool forceToolCall = false;
+    bool lastAdvertisedRead = false;
     Task generate(ModelStep step, Delta delta, std::shared_ptr<ModelReply> reply) override {
         ++calls;
-        CHECK(step.tools.size() == 1 && step.tools[0].generation == "g1");
+        lastAdvertisedRead = !step.tools.isEmpty();
+        if (step.tools.isEmpty() && !forceToolCall) {
+            reply->text = "analysis";
+            return pr::completedTask();
+        }
+        if (lastAdvertisedRead) CHECK(step.tools.size() == 1 && step.tools[0].generation == "g1");
         if (step.continuation.isEmpty() || repeat) {
             const QJsonObject fn{{"name", badTool ? "unknown" : "read_material"}, {"arguments", "{\"materialId\":\"M\"}"}};
             reply->toolCalls = {QJsonObject{{"id", "c"}, {"type", "function"}, {"function", fn}}};
@@ -53,7 +61,12 @@ public:
     ToolAction action;
     std::shared_ptr<ToolReply> output;
     pr::Promise<void> gate;
-    QVector<ToolDescription> tools() const override { return {{"read_material", "g1", {}}}; }
+    bool readReady = true;
+    QVector<ToolDescription> tools() const override {
+        QVector<ToolDescription> tools{{"other_tool", "g2", {}}};
+        if (readReady) tools.append({"read_material", "g1", {}});
+        return tools;
+    }
     Task execute(const RunInput& input, ToolAction call, Update update, std::shared_ptr<ToolReply> reply) override {
         ++executions;
         CHECK(call.runId == input.runId && call.generation == "g1" && call.arguments["materialId"] == "M");
@@ -110,8 +123,41 @@ static void test()
     CHECK(success.tryResult()->hasValue() && reply->text == "answer" && delta == "answer");
     CHECK(events.contains("approval") && reply->references == QStringList{"M"});
 
+    auto presets = registry.find<AgentPresetPort>({agentPresetsKey}).value();
+    CHECK(presets.withService([](AgentPresetPort& p) {
+        const auto choices = p.presets();
+        CHECK(choices.size() == 2 && choices[0].id == "materials" && !choices[0].label.isEmpty()
+              && choices[1].id == "analysis" && !choices[1].label.isEmpty());
+    }).hasValue());
+    auto runPreset = [&](const QString& preset) {
+        return presets.invoke([&, preset](AgentPresetPort& p) {
+            return p.start({input, preset}, {}, {}, reply);
+        });
+    };
+    input.runId = "unknown";
+    const auto before = model->calls;
+    auto unknown = runPreset("oops");
+    wait([&] { return unknown.isReady(); });
+    CHECK(unknown.tryResult()->error().code == pr::ErrorCode::InvalidArgument && model->calls == before);
+    input.runId = "messages";
+    auto messages = runPreset("analysis");
+    wait([&] { return messages.isReady(); });
+    CHECK(messages.tryResult()->hasValue() && reply->text == "analysis" && !model->lastAdvertisedRead && h->executions == 1);
+    input.runId = "forbidden";
+    model->forceToolCall = true;
+    auto forbidden = runPreset("analysis");
+    wait([&] { return forbidden.isReady(); });
+    CHECK(!forbidden.tryResult()->hasValue() && h->executions == 1);
+    model->forceToolCall = false;
+    h->readReady = false;
+    input.runId = "missing material tool";
+    auto absent = runPreset("materials");
+    wait([&] { return absent.isReady(); });
+    CHECK(absent.tryResult()->hasValue() && !model->lastAdvertisedRead && h->executions == 1);
+    h->readReady = true;
+
     input.runId = "r2";
-    auto refuse = start();
+    auto refuse = runPreset({});
     wait([&] { return h->last.runId == "r2"; });
     CHECK(agent.withService([&](AgentPort& p) { CHECK(p.answer("r2", h->action.actionId, false)); }).hasValue());
     wait([&] { return refuse.isReady(); });

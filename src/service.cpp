@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include <loom_ai/agent_presets.hpp>
 #include <QHash>
 #include <QJsonDocument>
 #include <QSet>
@@ -30,9 +31,10 @@ struct Run {
     std::shared_ptr<ToolReply> toolReply;
     QString actionId;
     std::optional<Task> pending;
+    bool allowMaterialTools = true;
 };
 
-class Agent final : public AgentPort {
+class Agent final : public AgentPort, public AgentPresetPort {
 public:
     Agent(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness)
         : model_(std::move(model)), harness_(std::move(harness))
@@ -45,6 +47,21 @@ public:
 
     Task start(RunInput input, Delta delta, Update update, std::shared_ptr<AgentReply> reply) override
     {
+        return start(PresetRunInput{std::move(input), {}}, std::move(delta), std::move(update), std::move(reply));
+    }
+
+    QVector<AgentPreset> presets() const override
+    {
+        return {{QStringLiteral("materials"), QStringLiteral("读取所选资料")},
+                {QStringLiteral("analysis"), QStringLiteral("只分析消息")}};
+    }
+
+    Task start(PresetRunInput selection, Delta delta, Update update, std::shared_ptr<AgentReply> reply) override
+    {
+        auto& input = selection.run;
+        const bool materialTools = selection.presetId.isEmpty() || selection.presetId == QStringLiteral("materials");
+        if (!materialTools && selection.presetId != QStringLiteral("analysis"))
+            return pr::failedTask(makeError(ErrorCode::InvalidArgument, "Unknown Agent preset"));
         if (retiring_ || lifetime_.isCancellationRequested())
             return pr::failedTask(makeError(ErrorCode::ServiceRetiring, "Agent is retiring"));
         if (input.runId.isEmpty() || !reply || input.prompt.trimmed().isEmpty())
@@ -54,6 +71,11 @@ public:
         if (input.cancel.isCancellationRequested())
             return pr::failedTask(cancelled());
         auto run = std::make_shared<Run>();
+        run->allowMaterialTools = materialTools;
+        if (!materialTools) {
+            input.snapshots.clear();
+            input.materialIds.clear();
+        }
         run->input = std::move(input);
         run->caller = run->input.cancel;
         run->input.cancel = run->stop.token();
@@ -63,6 +85,8 @@ public:
         runs_.insert(run->input.runId, run);
         if (!timer_.isActive()) timer_.start();
         try {
+            if (run->update)
+                run->update({"agent.preset", "agent_preset", materialTools ? QStringLiteral("materials") : QStringLiteral("analysis")});
             generate(run);
         } catch (...) {
             finish(run, makeError(ErrorCode::CallbackFailed, "Agent startup callback failed"));
@@ -114,8 +138,16 @@ private:
         if (stopping(*run)) return finish(run, cancelled());
         if (++run->step > 16)
             return finish(run, makeError(ErrorCode::StepLimitExceeded, "Agent model step limit reached"));
-        const auto catalog = harness_.withService([&](HarnessPort& h) { run->advertised = h.tools(); });
-        if (!catalog.hasValue()) return finish(run, catalog.error());
+        run->advertised.clear();
+        if (run->allowMaterialTools && !run->input.materialIds.isEmpty()) {
+            const auto catalog = harness_.withService([&](HarnessPort& h) {
+                for (const auto& tool : h.tools()) {
+                    if (tool.name == QStringLiteral("read_material") && !tool.generation.isEmpty())
+                        run->advertised.append(tool);
+                }
+            });
+            if (!catalog.hasValue()) return finish(run, catalog.error());
+        }
         run->actionId.clear();
         run->toolReply.reset();
         run->modelReply = std::make_shared<ModelReply>();
@@ -238,7 +270,9 @@ Task publishAgent(pr::Context context)
     }, "agent.runs");
     if (!cleanup.hasValue()) return pr::failedTask(cleanup.error());
     auto port = context.provide<AgentPort>({agentKey}, agent);
-    return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    if (!port.hasValue()) return pr::failedTask(port.error());
+    auto presetPort = context.provide<AgentPresetPort>({agentPresetsKey}, agent);
+    return presetPort.hasValue() ? pr::completedTask() : pr::failedTask(presetPort.error());
 }
 }
 
@@ -248,7 +282,7 @@ plugin_runtime::Task<void> activateAgent(plugin_runtime::Context context)
     using namespace loom_ai::ports;
     Runtime runtime(publishAgent,
         {ServiceRequirement::of<ModelPort>({modelKey}), ServiceRequirement::of<HarnessPort>({harnessKey})},
-        {ServiceOutput::of<AgentPort>({agentKey})});
+        {ServiceOutput::of<AgentPort>({agentKey}), ServiceOutput::of<AgentPresetPort>({agentPresetsKey})});
     const auto child = context.inject(runtime);
     return child.hasValue() ? completedTask() : failedTask(child.error());
 }
