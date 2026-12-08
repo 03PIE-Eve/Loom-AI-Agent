@@ -1,12 +1,10 @@
 #include "service.hpp"
+#include "orchestration.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/planning.hpp>
 #include <loom_ai/preset_policies.hpp>
 #include <QHash>
-#include <QJsonDocument>
-#include <QSet>
 #include <QTimer>
-#include <algorithm>
 #include <optional>
 
 namespace {
@@ -24,18 +22,10 @@ struct Run {
     std::shared_ptr<AgentReply> reply;
     pr::Promise<void> done;
 
-    int step = 0;
-    int nextAction = 0;
-    QVector<ToolDescription> advertised;
-    QJsonArray conversation;
-    QStringList references;
-    std::shared_ptr<ModelReply> modelReply;
-    std::shared_ptr<ToolReply> toolReply;
+    std::unique_ptr<Orchestration> orchestration;
     std::shared_ptr<PlanReply> plan;
     pr::CancellationToken planBinding;
-    QString actionId;
-    std::optional<Task> pending;
-    bool allowMaterialTools = true;
+    std::optional<Task> planningTask;
 };
 
 class Agent final : public AgentPort, public AgentPresetPort, public AgentPresetPoliciesPort {
@@ -93,7 +83,6 @@ public:
         if (input.cancel.isCancellationRequested())
             return pr::failedTask(cancelled());
         auto run = std::make_shared<Run>();
-        run->allowMaterialTools = materialTools;
         if (planning) {
             run->plan = std::make_shared<PlanReply>();
             run->planBinding = plannerLifetime_;
@@ -115,10 +104,19 @@ public:
                 run->update({"agent.preset", "agent_preset", materialTools ? QStringLiteral("materials") : selection.presetId});
             if (stopping(*run)) finish(run, cancelled());
             else if (planning) {
-                run->pending = planner->invoke([run](PlanningPort& service) {
+                run->planningTask = planner->invoke([run](PlanningPort& service) {
                     return service.plan(run->input.runId, run->input.cancel, run->plan);
                 });
-            } else generate(run);
+            } else {
+                // Tokens alone cross the thread boundary; mutable Run state stays on the owner.
+                auto cancelled = [stop = run->input.cancel, caller = run->caller, owner = lifetime_] {
+                    return stop.isCancellationRequested() || caller.isCancellationRequested() ||
+                           owner.isCancellationRequested();
+                };
+                run->orchestration = std::make_unique<Orchestration>(model_, harness_, run->input, materialTools,
+                    std::move(run->delta), std::move(run->update), std::move(cancelled));
+                run->orchestration->start();
+            }
         } catch (...) {
             finish(run, makeError(ErrorCode::CallbackFailed, "Agent startup callback failed"));
         }
@@ -128,10 +126,7 @@ public:
     bool answer(const QString& runId, const QString& actionId, bool allow) override
     {
         const auto run = runs_.value(runId);
-        if (!run || actionId.isEmpty() || run->actionId != actionId || stopping(*run)) return false;
-        bool accepted = false;
-        const auto result = harness_.withService([&](HarnessPort& h) { accepted = h.answer(runId, actionId, allow); });
-        return result.hasValue() && accepted;
+        return run && run->orchestration && !stopping(*run) && run->orchestration->answer(actionId, allow);
     }
 
     Task retire()
@@ -165,96 +160,6 @@ private:
         }
     }
 
-    void generate(const Active& run)
-    {
-        if (stopping(*run)) return finish(run, cancelled());
-        if (++run->step > 16)
-            return finish(run, makeError(ErrorCode::StepLimitExceeded, "Agent model step limit reached"));
-        run->advertised.clear();
-        if (run->allowMaterialTools && !run->input.materialIds.isEmpty()) {
-            const auto catalog = harness_.withService([&](HarnessPort& h) {
-                for (const auto& tool : h.tools()) {
-                    if (tool.name == QStringLiteral("read_material") && !tool.generation.isEmpty())
-                        run->advertised.append(tool);
-                }
-            });
-            if (!catalog.hasValue()) return finish(run, catalog.error());
-        }
-        run->actionId.clear();
-        run->toolReply.reset();
-        run->modelReply = std::make_shared<ModelReply>();
-        ModelStep step{run->input.runId, run->conversation, run->advertised, run->references, run->input.cancel};
-        if (run->update)
-            run->update({"agent.model." + QString::number(run->step), "progress", QStringLiteral("正在调用模型")});
-        if (stopping(*run)) return finish(run, cancelled());
-        run->pending = model_.invoke([this, run, step = std::move(step)](ModelPort& model) {
-            return model.generate(step, [this, run](const QString& text) {
-                if (!stopping(*run) && run->delta) run->delta(text);
-            }, run->modelReply);
-        });
-    }
-
-    void acceptModel(const Active& run)
-    {
-        const auto& message = *run->modelReply;
-        if (message.toolCalls.isEmpty()) {
-            if (message.text.trimmed().isEmpty())
-                return finish(run, makeError(ErrorCode::AbiProtocol, "Model returned an empty answer"));
-            *run->reply = {message.text, run->references};
-            return finish(run);
-        }
-        if (message.toolCalls.size() > 16)
-            return finish(run, makeError(ErrorCode::StepLimitExceeded, "Agent tool call limit reached"));
-        QSet<QString> ids;
-        for (const auto& item : message.toolCalls) {
-            const auto call = item.toObject();
-            const auto id = call.value("id").toString();
-            if (id.isEmpty() || ids.contains(id) || call.value("type") != "function")
-                return finish(run, makeError(ErrorCode::AbiProtocol, "Invalid model tool call"));
-            ids.insert(id);
-        }
-        run->conversation.append(QJsonObject{{"role", "assistant"}, {"content", message.text}, {"tool_calls", message.toolCalls}});
-        run->nextAction = 0;
-        executeNext(run);
-    }
-
-    void executeNext(const Active& run)
-    {
-        if (stopping(*run)) return finish(run, cancelled());
-        const auto& calls = run->modelReply->toolCalls;
-        if (run->nextAction == calls.size()) return generate(run);
-        const auto call = calls.at(run->nextAction++).toObject();
-        const auto fn = call.value("function").toObject();
-        const auto name = fn.value("name").toString();
-        const auto args = QJsonDocument::fromJson(fn.value("arguments").toString().toUtf8());
-        if (name.isEmpty() || !args.isObject())
-            return finish(run, makeError(ErrorCode::AbiProtocol, "Malformed model tool arguments"));
-        const auto tool = std::find_if(run->advertised.cbegin(), run->advertised.cend(), [&](const auto& t) { return t.name == name; });
-        if (tool == run->advertised.cend() || tool->generation.isEmpty())
-            return finish(run, makeError(ErrorCode::DependencyMissing, "Requested tool was not advertised"));
-        // The action ID belongs to this Run; provider-supplied tool IDs are only conversation correlations.
-        run->actionId = QStringLiteral("step-%1-action-%2").arg(run->step).arg(run->nextAction);
-        ToolAction action{run->input.runId, run->actionId, name, tool->generation, args.object()};
-        run->toolReply = std::make_shared<ToolReply>();
-        run->pending = harness_.invoke([run, action = std::move(action)](HarnessPort& harness) {
-            return harness.execute(run->input, action, run->update, run->toolReply);
-        });
-    }
-
-    void acceptTool(const Active& run)
-    {
-        for (const QString& ref : run->toolReply->references) {
-            if (!run->input.materialIds.contains(ref))
-                return finish(run, makeError(ErrorCode::AbiProtocol, "Tool returned an out-of-scope material reference"));
-            if (!run->references.contains(ref)) run->references.append(ref);
-        }
-        const auto call = run->modelReply->toolCalls.at(run->nextAction - 1).toObject();
-        run->conversation.append(QJsonObject{{"role", "tool"}, {"tool_call_id", call.value("id")}, {"content", run->toolReply->text}});
-        run->actionId.clear();
-        run->toolReply.reset();
-        executeNext(run);
-    }
-
     void acceptPlan(const Active& run)
     {
         if (!validPlan(*run->plan))
@@ -276,16 +181,24 @@ private:
         const auto current = runs_.values();
         for (const auto& run : current) {
             const bool stop = stopping(*run);
-            if (!run->pending) continue;
-            const auto result = run->pending->tryResult();
-            if (!result) continue;
-            run->pending.reset();
             try {
-                if (stop) finish(run, cancelled());
-                else if (!result->hasValue()) finish(run, result->error());
-                else if (run->plan) acceptPlan(run);
-                else if (run->toolReply) acceptTool(run);
-                else acceptModel(run);
+                if (run->orchestration) {
+                    const auto result = run->orchestration->poll();
+                    if (!result) continue;
+                    if (stop || stopping(*run)) finish(run, cancelled());
+                    else if (!result->hasValue()) finish(run, result->error());
+                    else {
+                        *run->reply = result->value();
+                        finish(run);
+                    }
+                } else if (run->planningTask) {
+                    const auto result = run->planningTask->tryResult();
+                    if (!result) continue;
+                    run->planningTask.reset();
+                    if (stop) finish(run, cancelled());
+                    else if (!result->hasValue()) finish(run, result->error());
+                    else acceptPlan(run);
+                }
             } catch (const std::exception& error) {
                 finish(run, makeError(ErrorCode::CallbackFailed, error.what()));
             } catch (...) {

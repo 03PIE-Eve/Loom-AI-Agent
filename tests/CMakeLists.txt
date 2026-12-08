@@ -1,3 +1,9 @@
 add_executable(loom_ai_agent_tests agent_tests.cpp)
 target_link_libraries(loom_ai_agent_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
 add_test(NAME loom_ai.agent COMMAND loom_ai_agent_tests)
+
+add_executable(loom_ai_wuwe_engine_tests wuwe_engine_tests.cpp)
+target_include_directories(loom_ai_wuwe_engine_tests PRIVATE ../src)
+target_link_libraries(loom_ai_wuwe_engine_tests PRIVATE loom_ai_agent_engine Qt5::Core)
+target_compile_features(loom_ai_wuwe_engine_tests PRIVATE cxx_std_17)
+add_test(NAME loom_ai.wuwe_engine COMMAND loom_ai_wuwe_engine_tests)

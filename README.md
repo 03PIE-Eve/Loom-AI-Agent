@@ -1,12 +1,18 @@
 # Loom AI Agent
 
-Orchestrate conversation turns using the model and execution services.
+Orchestrate conversation turns with Wuwe, using Loom's model and execution services.
+
+## Build decision
+
+Wuwe 1.0.0 owns the model/tool loop. The independent Agent package links its C++20 implementation privately into the service DLL. Loom's model port supplies the approved provider and context, and the Harness port supplies tools and approvals. Qt service code and the installed business contracts continue to compile as C++17.
+
+The upstream SDK builds a single library that also integrates HTTP transports, optional SQLite storage, and document parsing. This plugin uses the runner and Planning APIs with host-supplied adapters. Its pinned source archive supplies the upstream headers, JSON dependency and two compiled LLM support files that these APIs use. The normal Release preset builds them from source, using the same MSVC toolchain and dynamic CRT as the host. This keeps the plugin independently reproducible on an offline build machine. The archive and its regeneration instructions are in [third_party/wuwe](third_party/wuwe/UPSTREAM.md).
 
 ## Run ownership
 
-The root owns one child Runtime that requires the model and Harness services. The child publishes the Agent endpoint when both dependencies resolve. Each accepted Run gets its own continuation, cancellation source, public update stream and completion promise. The Agent asks the model for a next action, freezes the advertised tool generations for that call, and sends each requested action to Harness in order. Harness owns approval and actual effects. The Agent returns only citations received from successful actions within the task's admitted material scope.
+The root owns a child Runtime that requires the model and Harness services. The child publishes the Agent endpoint when both dependencies resolve. Each accepted Run has a cancellation source, public update stream and completion promise. Wuwe drives the conversation on a worker. A model adapter publishes the available tool descriptions for each model call. A tool adapter sends requested actions to Harness using the advertised generations. Harness owns approval and actual effects. The Agent returns only citations received from successful actions within the task's admitted material scope.
 
-Only one provider operation is in flight for each Run. A Qt owner-thread timer observes its completion and forwards caller cancellation while the Run is active. The service retains the asynchronous invocation lease until the provider settles. Retirement closes admission and signals every active Run. The timer stops once the last Run drains. A Run is limited to 16 model steps and 16 actions per step.
+The adapters queue model and tool operations onto the Qt service owner's thread and return their results to Wuwe. The owner event loop receives approvals and cancellation while a worker waits. Retirement closes admission, requests cancellation and drains accepted port calls, callbacks and workers before releasing their resources. A Run is limited to 16 model calls and 16 tool requests per model response.
 
 ## Session presets
 
