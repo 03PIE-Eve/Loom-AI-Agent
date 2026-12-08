@@ -1,5 +1,7 @@
 #include "service.hpp"
 #include <loom_ai/agent_presets.hpp>
+#include <loom_ai/planning.hpp>
+#include <loom_ai/preset_policies.hpp>
 #include <QHash>
 #include <QJsonDocument>
 #include <QSet>
@@ -29,12 +31,14 @@ struct Run {
     QStringList references;
     std::shared_ptr<ModelReply> modelReply;
     std::shared_ptr<ToolReply> toolReply;
+    std::shared_ptr<PlanReply> plan;
+    pr::CancellationToken planBinding;
     QString actionId;
     std::optional<Task> pending;
     bool allowMaterialTools = true;
 };
 
-class Agent final : public AgentPort, public AgentPresetPort {
+class Agent final : public AgentPort, public AgentPresetPort, public AgentPresetPoliciesPort {
 public:
     Agent(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness)
         : model_(std::move(model)), harness_(std::move(harness))
@@ -44,6 +48,12 @@ public:
     }
 
     void bindLifetime(pr::CancellationToken token) { lifetime_ = std::move(token); }
+    void bindPlanning(pr::ServiceRef<PlanningPort> ref, pr::CancellationToken token)
+    {
+        planner_ = std::move(ref);
+        plannerLifetime_ = std::move(token);
+    }
+    void unbindPlanning() { planner_.reset(); }
 
     Task start(RunInput input, Delta delta, Update update, std::shared_ptr<AgentReply> reply) override
     {
@@ -52,15 +62,27 @@ public:
 
     QVector<AgentPreset> presets() const override
     {
-        return {{QStringLiteral("materials"), QStringLiteral("读取所选资料")},
-                {QStringLiteral("analysis"), QStringLiteral("只分析消息")}};
+        QVector<AgentPreset> result{{QStringLiteral("materials"), QStringLiteral("读取所选资料")},
+                                    {QStringLiteral("analysis"), QStringLiteral("只分析消息")}};
+        if (planner_ && !plannerLifetime_.isCancellationRequested()) result.append({QStringLiteral("plan"), QStringLiteral("制定计划")});
+        return result;
+    }
+    QVector<AgentPresetPolicy> policies() const override
+    {
+        QVector<AgentPresetPolicy> result;
+        for (const auto& preset : presets()) result.append({preset.id, preset.id == QStringLiteral("materials")});
+        return result;
     }
 
     Task start(PresetRunInput selection, Delta delta, Update update, std::shared_ptr<AgentReply> reply) override
     {
         auto& input = selection.run;
         const bool materialTools = selection.presetId.isEmpty() || selection.presetId == QStringLiteral("materials");
-        if (!materialTools && selection.presetId != QStringLiteral("analysis"))
+        const bool planning = selection.presetId == QStringLiteral("plan");
+        const auto planner = planner_;
+        if (planning && (!planner_ || plannerLifetime_.isCancellationRequested()))
+            return pr::failedTask(makeError(ErrorCode::DependencyMissing, "Planning service is unavailable"));
+        if (!materialTools && !planning && selection.presetId != QStringLiteral("analysis"))
             return pr::failedTask(makeError(ErrorCode::InvalidArgument, "Unknown Agent preset"));
         if (retiring_ || lifetime_.isCancellationRequested())
             return pr::failedTask(makeError(ErrorCode::ServiceRetiring, "Agent is retiring"));
@@ -72,6 +94,10 @@ public:
             return pr::failedTask(cancelled());
         auto run = std::make_shared<Run>();
         run->allowMaterialTools = materialTools;
+        if (planning) {
+            run->plan = std::make_shared<PlanReply>();
+            run->planBinding = plannerLifetime_;
+        }
         if (!materialTools) {
             input.snapshots.clear();
             input.materialIds.clear();
@@ -86,8 +112,13 @@ public:
         if (!timer_.isActive()) timer_.start();
         try {
             if (run->update)
-                run->update({"agent.preset", "agent_preset", materialTools ? QStringLiteral("materials") : QStringLiteral("analysis")});
-            generate(run);
+                run->update({"agent.preset", "agent_preset", materialTools ? QStringLiteral("materials") : selection.presetId});
+            if (stopping(*run)) finish(run, cancelled());
+            else if (planning) {
+                run->pending = planner->invoke([run](PlanningPort& service) {
+                    return service.plan(run->input.runId, run->input.cancel, run->plan);
+                });
+            } else generate(run);
         } catch (...) {
             finish(run, makeError(ErrorCode::CallbackFailed, "Agent startup callback failed"));
         }
@@ -117,7 +148,8 @@ private:
 
     bool stopping(Run& run) const
     {
-        if (retiring_ || lifetime_.isCancellationRequested() || run.caller.isCancellationRequested())
+        if (retiring_ || lifetime_.isCancellationRequested() || run.caller.isCancellationRequested() ||
+            (run.plan && run.planBinding.isCancellationRequested()))
             run.stop.requestCancel();
         return run.input.cancel.isCancellationRequested();
     }
@@ -223,6 +255,21 @@ private:
         executeNext(run);
     }
 
+    void acceptPlan(const Active& run)
+    {
+        if (!validPlan(*run->plan))
+            return finish(run, makeError(ErrorCode::AbiProtocol, "Planning service returned an invalid checklist"));
+        QStringList lines;
+        for (const auto& item : run->plan->steps) {
+            if (stopping(*run)) return finish(run, cancelled());
+            lines.append(QStringLiteral("- [ ] ") + item.text);
+            if (run->update) run->update({QStringLiteral("plan.step.%1").arg(lines.size()), QStringLiteral("plan_step"), item.text});
+        }
+        if (stopping(*run)) return finish(run, cancelled());
+        *run->reply = {lines.join('\n'), {}};
+        finish(run);
+    }
+
     void poll()
     {
         // Copy shared handles: delivery may submit another Run or start retirement.
@@ -236,6 +283,7 @@ private:
             try {
                 if (stop) finish(run, cancelled());
                 else if (!result->hasValue()) finish(run, result->error());
+                else if (run->plan) acceptPlan(run);
                 else if (run->toolReply) acceptTool(run);
                 else acceptModel(run);
             } catch (const std::exception& error) {
@@ -248,6 +296,8 @@ private:
 
     pr::ServiceRef<ModelPort> model_;
     pr::ServiceRef<HarnessPort> harness_;
+    std::optional<pr::ServiceRef<PlanningPort>> planner_;
+    pr::CancellationToken plannerLifetime_;
     QHash<QString, Active> runs_;
     QTimer timer_;
     pr::CancellationToken lifetime_;
@@ -272,7 +322,21 @@ Task publishAgent(pr::Context context)
     auto port = context.provide<AgentPort>({agentKey}, agent);
     if (!port.hasValue()) return pr::failedTask(port.error());
     auto presetPort = context.provide<AgentPresetPort>({agentPresetsKey}, agent);
-    return presetPort.hasValue() ? pr::completedTask() : pr::failedTask(presetPort.error());
+    if (!presetPort.hasValue()) return pr::failedTask(presetPort.error());
+    auto policyPort = context.provide<AgentPresetPoliciesPort>({agentPresetPoliciesKey}, agent);
+    if (!policyPort.hasValue()) return pr::failedTask(policyPort.error());
+    pr::Runtime planning([agent](pr::Context ctx) {
+        auto planner = ctx.consume<PlanningPort>({planningKey});
+        if (!planner.hasValue()) return pr::failedTask(planner.error());
+        auto binding = ctx.effect([agent, ref = planner.value()](pr::EffectSetupContext setup) {
+            agent->bindPlanning(ref, setup.cancellation());
+            auto cleanup = setup.addCleanup([agent] { agent->unbindPlanning(); return pr::completedTask(); });
+            return cleanup.hasValue() ? pr::completedTask() : pr::failedTask(cleanup.error());
+        }, "agent.planning");
+        return binding.hasValue() ? binding.value().ready() : pr::failedTask(binding.error());
+    }, {pr::ServiceRequirement::of<PlanningPort>({planningKey})});
+    auto bound = context.inject(planning);
+    return bound.hasValue() ? pr::completedTask() : pr::failedTask(bound.error());
 }
 }
 
@@ -282,7 +346,8 @@ plugin_runtime::Task<void> activateAgent(plugin_runtime::Context context)
     using namespace loom_ai::ports;
     Runtime runtime(publishAgent,
         {ServiceRequirement::of<ModelPort>({modelKey}), ServiceRequirement::of<HarnessPort>({harnessKey})},
-        {ServiceOutput::of<AgentPort>({agentKey}), ServiceOutput::of<AgentPresetPort>({agentPresetsKey})});
+        {ServiceOutput::of<AgentPort>({agentKey}), ServiceOutput::of<AgentPresetPort>({agentPresetsKey}),
+         ServiceOutput::of<AgentPresetPoliciesPort>({agentPresetPoliciesKey})});
     const auto child = context.inject(runtime);
     return child.hasValue() ? completedTask() : failedTask(child.error());
 }

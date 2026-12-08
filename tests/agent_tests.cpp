@@ -1,5 +1,7 @@
 #include "service.hpp"
 #include <loom_ai/agent_presets.hpp>
+#include <loom_ai/planning.hpp>
+#include <loom_ai/preset_policies.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -84,6 +86,19 @@ public:
     }
 };
 
+class Planner final : public PlanningPort {
+public:
+    pr::Promise<void> gate;
+    pr::CancellationToken stop;
+    bool hold = false;
+    Task plan(const QString&, pr::CancellationToken token, std::shared_ptr<PlanReply> output) override
+    {
+        stop = token;
+        output->steps = {{"Sort the cards"}, {"Label the boxes"}};
+        return hold ? gate.task() : pr::completedTask();
+    }
+};
+
 static void test()
 {
     auto scheduler = std::make_shared<pr::qt::QtScheduler>();
@@ -134,6 +149,42 @@ static void test()
             return p.start({input, preset}, {}, {}, reply);
         });
     };
+    auto noPlan = runPreset("plan");
+    wait([&] { return noPlan.isReady(); });
+    CHECK(noPlan.tryResult()->error().code == pr::ErrorCode::DependencyMissing);
+    auto planner = std::make_shared<Planner>();
+    auto planningHandle = registry.stage<PlanningPort>({planningKey}, planner).value();
+    CHECK(planningHandle.publish().hasValue());
+    const auto policies = registry.find<AgentPresetPoliciesPort>({agentPresetPoliciesKey}).value();
+    auto planOffered = [&] {
+        bool offered = false;
+        CHECK(policies.withService([&](AgentPresetPoliciesPort& p) {
+            for (const auto& policy : p.policies()) {
+                CHECK(policy.acceptsMaterials == (policy.id == "materials"));
+                if (policy.id == "plan") offered = true;
+            }
+        }).hasValue());
+        return offered;
+    };
+    wait(planOffered);
+    input.runId = "my-plan";
+    QVector<PublicUpdate> planEvents;
+    const auto beforePlan = model->calls;
+    auto planned = presets.invoke([&](AgentPresetPort& p) {
+        return p.start({input, "plan"}, {}, [&](const PublicUpdate& u) { planEvents.append(u); }, reply);
+    });
+    wait([&] { return planned.isReady(); });
+    CHECK(planned.tryResult()->hasValue() && model->calls == beforePlan && h->executions == 1);
+    CHECK(planEvents.size() == 3 && planEvents.at(1).id == "plan.step.1" && planEvents.at(1).kind == "plan_step" &&
+          planEvents.at(2).text == "Label the boxes" && reply->text == "- [ ] Sort the cards\n- [ ] Label the boxes");
+    planner->hold = true;
+    input.runId = "planner-loss";
+    auto lost = runPreset("plan");
+    CHECK(planningHandle.retire().hasValue());
+    wait([&] { return planner->stop.isCancellationRequested(); });
+    planner->gate.resolve();
+    wait([&] { return lost.isReady(); });
+    CHECK(!lost.tryResult()->hasValue() && planningHandle.release().hasValue() && !planOffered());
     input.runId = "unknown";
     const auto before = model->calls;
     auto unknown = runPreset("oops");
