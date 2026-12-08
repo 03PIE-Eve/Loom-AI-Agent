@@ -1,5 +1,6 @@
 #include "orchestration.hpp"
 #include "wuwe_engine.hpp"
+#include "workflow_ports.hpp"
 #include <QJsonDocument>
 #include <QObject>
 #include <chrono>
@@ -8,13 +9,10 @@
 
 namespace pr = plugin_runtime;
 namespace engine = loom_ai::engine;
+namespace wf = loom_ai::workflow;
 using namespace loom_ai::ports;
 
 namespace {
-struct PortFailure {
-    pr::ErrorInfo error;
-};
-
 pr::ErrorCode codeFor(engine::Code code)
 {
     switch (code) {
@@ -22,6 +20,19 @@ pr::ErrorCode codeFor(engine::Code code)
     case engine::Code::Limit: return pr::ErrorCode::StepLimitExceeded;
     case engine::Code::MissingTool: return pr::ErrorCode::DependencyMissing;
     case engine::Code::Cancelled: return pr::ErrorCode::OperationCancelled;
+    }
+    return pr::ErrorCode::CallbackFailed;
+}
+
+pr::ErrorCode codeFor(wf::Code code)
+{
+    switch (code) {
+    case wf::Code::Conflict: return pr::ErrorCode::ConfigConflict;
+    case wf::Code::Interrupted: return pr::ErrorCode::DependencyMissing;
+    case wf::Code::Denied:
+    case wf::Code::Cancelled: return pr::ErrorCode::OperationCancelled;
+    case wf::Code::Storage: return pr::ErrorCode::ConfigIo;
+    case wf::Code::Protocol: return pr::ErrorCode::AbiProtocol;
     }
     return pr::ErrorCode::CallbackFailed;
 }
@@ -140,56 +151,113 @@ struct Orchestration::State final : QObject {
         });
     }
 
-    std::future<std::string> execute(const std::string& id, const engine::Tool& tool, const std::string& arguments)
+    std::future<std::string> execute(const std::string& id, const engine::Tool& tool, const QJsonObject& args,
+                                     bool returnText)
     {
         checkAdmission();
-        const auto args = QJsonDocument::fromJson(QByteArray::fromStdString(arguments));
-        if (!args.isObject())
-            throw PortFailure{pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid tool arguments")};
         actionId = QString::fromStdString(id);
         ToolAction action{input.runId, actionId, QString::fromStdString(tool.name),
-                          QString::fromStdString(tool.generation), args.object()};
+                          QString::fromStdString(tool.generation), args};
         auto output = std::make_shared<ToolReply>();
         return invoke([&] {
             return harness.invoke([this, action = std::move(action), output](HarnessPort& port) mutable {
                 return port.execute(input, std::move(action), update, output);
             });
-        }, [this, output] {
+        }, [this, output, returnText] {
             for (const auto& ref : output->references) {
                 if (!input.materialIds.contains(ref))
                     throw PortFailure{pr::makeError(pr::ErrorCode::AbiProtocol, "Tool returned an out-of-scope reference")};
                 if (!references.contains(ref)) references.append(ref);
             }
-            return output->text.toStdString();
+            return returnText ? output->text.toStdString() : std::string{};
         });
     }
 
-    pr::Result<QString> run(const std::string& prompt)
+    void launch(std::function<std::string()> run)
     {
         using Result = pr::Result<QString>;
-        try {
-            engine::Hooks hooks;
-            hooks.catalog = [this] { return onOwner([this] { return catalog(); }); };
-            hooks.model = [this](int step, const std::string& continuation, const std::vector<engine::Tool>&) {
-                return onOwner([&] { return generate(step, continuation); }).get();
-            };
-            hooks.execute = [this](const std::string& action, const engine::Tool& tool, const std::string& args) {
-                return onOwner([&] { return execute(action, tool, args); }).get();
-            };
-            hooks.cancelled = cancelled;
-            const auto answer = QString::fromStdString(engine::run(prompt, std::move(hooks)));
-            if (answer.trimmed().isEmpty())
-                return Result::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an empty answer"));
-            return Result::success(answer);
-        } catch (const PortFailure& failure) {
-            return Result::failure(failure.error);
-        } catch (const engine::Error& error) {
-            return Result::failure(pr::makeError(codeFor(error.code), error.what()));
-        } catch (const std::exception& error) {
-            return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, error.what()));
-        } catch (...) {
-            return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, "Agent callback failed"));
-        }
+        worker = std::async(std::launch::async, [run = std::move(run)] {
+            try {
+                const auto answer = QString::fromStdString(run());
+                if (answer.trimmed().isEmpty())
+                    return Result::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an empty answer"));
+                return Result::success(answer);
+            } catch (const PortFailure& failure) {
+                return Result::failure(failure.error);
+            } catch (const engine::Error& error) {
+                return Result::failure(pr::makeError(codeFor(error.code), error.what()));
+            } catch (const wf::Error& error) {
+                return Result::failure(pr::makeError(codeFor(error.code), error.what()));
+            } catch (const std::exception& error) {
+                return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, error.what()));
+            } catch (...) {
+                return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, "Agent callback failed"));
+            }
+        });
+    }
+
+    std::string runAgent(const std::string& prompt)
+    {
+        engine::Hooks hooks;
+        hooks.catalog = [this] { return onOwner([this] { return catalog(); }); };
+        hooks.model = [this](int step, const std::string& continuation, const std::vector<engine::Tool>&) {
+            return onOwner([&] { return generate(step, continuation); }).get();
+        };
+        hooks.execute = [this](const std::string& action, const engine::Tool& tool, const std::string& args) {
+            const auto arguments = QJsonDocument::fromJson(QByteArray::fromStdString(args));
+            if (!arguments.isObject()) throw engine::Error(engine::Code::Protocol, "Invalid tool arguments");
+            return onOwner([&] { return execute(action, tool, arguments.object(), true); }).get();
+        };
+        hooks.cancelled = cancelled;
+        return engine::run(prompt, std::move(hooks));
+    }
+
+    std::string runWorkflow(const WorkflowPorts& ports, const QString& directory)
+    {
+        const auto scope = onOwner([&] { checkAdmission(); return workflowScope(ports, input, directory); });
+        wf::Hooks hooks;
+        hooks.cancelled = cancelled;
+        hooks.lookup = [&](const wf::Ticket& ticket) {
+            return onOwner([&] { checkAdmission(); return workflowReceipt(ports, ticket); });
+        };
+        hooks.read = [&](const wf::Ticket& ticket) {
+            onOwner([&] {
+                const auto tools = catalog();
+                if (tools.size() != 1) throw PortFailure{pr::makeError(pr::ErrorCode::DependencyMissing, "Material tool unavailable")};
+                if (ticket.runId != scope.runId) throw wf::Error(wf::Code::Protocol, "Read must belong to this Run");
+                proposeWorkflowRead(ports, input.runId, QString::fromStdString(ticket.actionId));
+                return execute(ticket.actionId, tools.front(), {{"materialId", input.materialIds.front()}}, false);
+            }).get();
+        };
+        hooks.summarize = [&](const wf::Ticket& ticket) {
+            return onOwner([&] {
+                checkAdmission();
+                auto out = std::make_shared<AgentReply>();
+                return invoke([&] {
+                    return ports.gateway.invoke([this, out, ticket](WorkflowMaterialPort& port) {
+                        return port.summarize(input.runId, QString::fromStdString(ticket.runId),
+                            QString::fromStdString(ticket.actionId), [this](const QString& text) {
+                                if (delta && !cancelled()) delta(text);
+                            }, out);
+                    });
+                }, [this, out] {
+                    if (out->references != input.materialIds)
+                        throw wf::Error(wf::Code::Protocol, "Workflow result has unexpected references");
+                    references = out->references;
+                    return out->text.toStdString();
+                });
+            }).get();
+        };
+        hooks.progress = [&](const std::string& id, const std::string& status) {
+            onOwner([&] {
+                if (!update || cancelled()) return;
+                const auto step = id == "read" ? QStringLiteral("读取所选资料") : QStringLiteral("生成摘要");
+                const auto state = status == "started" ? QStringLiteral("开始") :
+                    status == "reused" ? QStringLiteral("已核对上次读取") : QStringLiteral("完成");
+                update({QString::fromStdString("workflow." + id + "." + status), "progress", step + QStringLiteral(" · ") + state});
+            });
+        };
+        return wf::run(scope, hooks);
     }
 };
 
@@ -204,9 +272,15 @@ Orchestration::~Orchestration() = default;
 void Orchestration::start()
 {
     auto* state = state_.get();
-    state->worker = std::async(std::launch::async, [state, prompt = state->input.prompt.toStdString()] {
-        return state->run(prompt);
+    state->launch([state, prompt = state->input.prompt.toStdString()] {
+        return state->runAgent(prompt);
     });
+}
+
+void Orchestration::startWorkflow(const WorkflowPorts& ports, const QString& directory)
+{
+    auto* state = state_.get();
+    state->launch([state, ports, directory] { return state->runWorkflow(ports, directory); });
 }
 
 bool Orchestration::answer(const QString& action, bool allow)

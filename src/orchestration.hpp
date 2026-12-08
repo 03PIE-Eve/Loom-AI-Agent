@@ -3,6 +3,8 @@
 #include <loom_ai/ports.hpp>
 #include <optional>
 
+struct WorkflowPorts;
+
 // Owned on the Qt service thread until poll() reports the joined worker result.
 class Orchestration {
 public:
@@ -12,6 +14,7 @@ public:
                   loom_ai::ports::Update update, std::function<bool()> cancelled);
     ~Orchestration();
     void start();
+    void startWorkflow(const WorkflowPorts&, const QString& directory);
     bool answer(const QString& action, bool allow);
     std::optional<plugin_runtime::Result<loom_ai::ports::AgentReply>> poll();
 
