@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include "timed_tool.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/planning.hpp>
 #include <loom_ai/preset_policies.hpp>
@@ -33,8 +34,17 @@ public:
     int calls = 0;
     bool forceToolCall = false;
     bool lastAdvertisedRead = false;
+    Delta streamingDelta;
+    pr::CancellationToken streamingStop;
+    pr::Promise<void> streamDone;
     Task generate(ModelStep step, Delta delta, std::shared_ptr<ModelReply> reply) override {
         ++calls;
+        if (step.runId == "streaming-retirement") {
+            streamingStop = step.cancel;
+            streamingDelta = std::move(delta);
+            streamingDelta("first chunk");
+            return streamDone.task();
+        }
         lastAdvertisedRead = !step.tools.isEmpty();
         if (step.tools.isEmpty() && !forceToolCall) {
             reply->text = "analysis";
@@ -64,6 +74,7 @@ public:
     std::shared_ptr<ToolReply> output;
     pr::Promise<void> gate;
     bool readReady = true;
+    std::unique_ptr<fixture::TimedTool> timedTool;
     QVector<ToolDescription> tools() const override {
         QVector<ToolDescription> tools{{"other_tool", "g2", {}}};
         if (readReady) tools.append({"read_material", "g1", {}});
@@ -81,6 +92,11 @@ public:
     bool answer(const QString& runId, const QString& actionId, bool allow) override {
         if (gate.task().isReady() || runId != action.runId || actionId != action.actionId) return false;
         if (!allow) return gate.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "rejected"));
+        if (runId == "retiring") {
+            if (timedTool) return false;
+            timedTool = std::make_unique<fixture::TimedTool>();
+            return true;
+        }
         *output = {"tool text", {"M"}};
         return gate.resolve();
     }
@@ -245,11 +261,33 @@ static void test()
     input.cancel = {};
     auto interrupted = start();
     wait([&] { return h->last.runId == input.runId; });
+    CHECK(agent.withService([&](AgentPort& p) { CHECK(p.answer(input.runId, h->action.actionId, true)); }).hasValue());
+    wait([&] { return h->timedTool && h->timedTool->resultReady(); });
+    const auto timeout = h->timedTool->result();
+    CHECK(timeout == std::errc::timed_out && h->timedTool->callbackActive() && !interrupted.isReady());
+    RunInput streamInput{"streaming-retirement", "answer", {}, {}, {}};
+    QString streamed;
+    auto streamReply = std::make_shared<AgentReply>();
+    auto streaming = agent.invoke([&](AgentPort& port) {
+        return port.start(streamInput, [&](const QString& chunk) { streamed += chunk; }, {}, streamReply);
+    });
+    wait([&] { return streamed == "first chunk"; });
     auto shutdown = agentInstance.stop();
-    wait([&] { return h->last.cancel.isCancellationRequested(); });
+    wait([&] { return h->last.cancel.isCancellationRequested() && model->streamingStop.isCancellationRequested(); });
     CHECK(!shutdown.isReady() && !interrupted.isReady());
-    h->gate.resolve();
-    wait([&] { return shutdown.isReady() && interrupted.isReady(); });
+    model->streamingDelta("late chunk");
+    CHECK(streamed == "first chunk");
+    CHECK(h->timedTool->callbackActive());
+    h->timedTool->releaseAndJoin();
+    CHECK(!h->timedTool->callbackActive());
+    h->gate.reject(pr::makeError(pr::ErrorCode::CallbackFailed, timeout.message()));
+    wait([&] { return interrupted.isReady(); });
+    CHECK(!shutdown.isReady() && !streaming.isReady());
+    model->streamingDelta = {};
+    model->streamDone.resolve();
+    wait([&] { return shutdown.isReady() && streaming.isReady(); });
+    CHECK(streaming.tryResult()->error().code == pr::ErrorCode::OperationCancelled);
+    CHECK(streamReply->text.isEmpty() && streamed == "first chunk");
     CHECK(shutdown.tryResult()->value().quiescent && !interrupted.tryResult()->hasValue());
     CHECK(!registry.find<AgentPort>({agentKey}).hasValue());
     CHECK(modelHandle.retire().hasValue() && modelHandle.release().hasValue());

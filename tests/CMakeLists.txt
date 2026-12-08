@@ -1,10 +1,13 @@
+add_library(loom_ai_agent_timeout_fixture STATIC timed_tool.cpp)
+target_link_libraries(loom_ai_agent_timeout_fixture PRIVATE loom_wuwe_runner)
+target_compile_options(loom_ai_agent_timeout_fixture PRIVATE /bigobj /Zc:__cplusplus)
 add_executable(loom_ai_agent_tests agent_tests.cpp)
-target_link_libraries(loom_ai_agent_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+target_link_libraries(loom_ai_agent_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt loom_ai_agent_timeout_fixture)
 add_test(NAME loom_ai.agent COMMAND loom_ai_agent_tests)
 
 add_executable(loom_ai_wuwe_engine_tests wuwe_engine_tests.cpp)
 target_include_directories(loom_ai_wuwe_engine_tests PRIVATE ../src)
-target_link_libraries(loom_ai_wuwe_engine_tests PRIVATE loom_ai_agent_engine Qt5::Core)
+target_link_libraries(loom_ai_wuwe_engine_tests PRIVATE loom_ai_agent_engine Qt5::Core loom_ai_agent_timeout_fixture)
 target_compile_features(loom_ai_wuwe_engine_tests PRIVATE cxx_std_17)
 add_test(NAME loom_ai.wuwe_engine COMMAND loom_ai_wuwe_engine_tests)
 

@@ -1,4 +1,5 @@
 #include "wuwe_engine.hpp"
+#include "timed_tool.hpp"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -152,6 +153,41 @@ void cancelDuringTool()
         CHECK(e.code == Code::Cancelled && models == 1);
     }
 }
+
+void timeoutDuringPhysicalExit()
+{
+    // Hold the actual Wuwe tool worker in its TLS destructor after the error
+    // has reached the runner. Joining the error-bearing Task alone is too early.
+    struct ExitProbe {
+        std::promise<void>& entering;
+        std::shared_future<void> release;
+        ~ExitProbe() { entering.set_value(); release.wait(); }
+    };
+    std::promise<void> entering, resume;
+    auto exiting = entering.get_future();
+    auto released = resume.get_future().share();
+    fixture::TimedTool downstream;
+    auto hooks = baseHooks();
+    int models = 0;
+    hooks.model = [&](int, const auto&, const auto&) { ++models; return propose({call("a")}); };
+    hooks.execute = [&](const auto&, const auto&, const auto&) -> std::string {
+        thread_local ExitProbe probe{entering, released};
+        throw std::system_error(downstream.result());
+    };
+    auto completion = std::async(std::launch::async, [&] { return run("test", hooks); });
+    const auto entered = exiting.wait_for(3s);
+    const auto pending = completion.wait_for(10ms);
+    const bool active = downstream.callbackActive();
+    resume.set_value();
+    downstream.releaseAndJoin();
+    CHECK(entered == std::future_status::ready && active && pending == std::future_status::timeout);
+    try {
+        completion.get();
+        throw std::runtime_error("expected tool timeout");
+    } catch (const std::system_error& e) {
+        CHECK(e.code() == std::errc::timed_out && models == 1);
+    }
+}
 } // namespace
 
 int main()
@@ -160,6 +196,7 @@ int main()
         batchAndHistory();
         failuresAndBounds();
         cancelDuringTool();
+        timeoutDuringPhysicalExit();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
