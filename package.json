@@ -1,0 +1,10 @@
+{
+  "formatVersion": 1,
+  "kind": "service",
+  "name": "Loom AI Agent",
+  "publisher": "Loom AI",
+  "categories": [
+    "Workspace"
+  ],
+  "description": "Orchestrate conversation turns using the model and execution services."
+}

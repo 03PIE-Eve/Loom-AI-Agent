@@ -1,0 +1,3 @@
+add_executable(loom_ai_agent_tests agent_tests.cpp)
+target_link_libraries(loom_ai_agent_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+add_test(NAME loom_ai.agent COMMAND loom_ai_agent_tests)
