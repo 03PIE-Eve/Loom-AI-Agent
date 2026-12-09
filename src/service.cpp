@@ -20,16 +20,6 @@ using namespace loom_ai::ports;
 using pr::ErrorCode;
 using pr::makeError;
 
-template<class Port> struct BoundPort {
-    pr::ServiceRef<Port> service;
-    pr::CancellationToken lifetime;
-};
-
-template<class Binding> bool available(const std::optional<Binding>& binding)
-{
-    return binding && !binding->lifetime.isCancellationRequested();
-}
-
 struct Run {
     RunInput input;
     pr::CancellationToken caller;
@@ -81,7 +71,8 @@ public:
     void bindReview(std::optional<BoundPort<DelegatedReviewPort>> value) { review_ = std::move(value); }
     void bindSkills(std::optional<BoundPort<SkillModelPort>> value) { skillModel_ = std::move(value); }
     void bindSkillRouting(std::optional<BoundPort<SkillRoutingPort>> value) { routing_ = std::move(value); }
-    void bindWorkspaceSearch(std::optional<BoundPort<WorkspaceSearchToolPort>> value) { search_ = std::move(value); }
+    void bindWorkspaceSearch(std::optional<BoundPort<WorkspaceSearchToolPort>> value) { workspace_.literal = std::move(value); }
+    void bindWorkspaceQuery(std::optional<BoundPort<WorkspaceQueryToolPort>> value) { workspace_.query = std::move(value); }
     void bindWorkflow(WorkflowPorts ports) { workflow_ = std::move(ports); }
     void unbindWorkflow() { workflow_.reset(); }
 
@@ -101,7 +92,7 @@ public:
             result.append({QStringLiteral("delegated-review"), QStringLiteral("委派文字审阅")});
         if (canRouteSkills())
             result.append({QStringLiteral("skill-routing"), QStringLiteral("自动选择技能")});
-        if (available(search_))
+        if (available(workspace_.literal) || available(workspace_.query))
             result.append({QString::fromLatin1(workspaceSearchPreset), QStringLiteral("查找工作区内容")});
         if (available(skillModel_))
             for (auto it = skills_.cbegin(); it != skills_.cend(); ++it) result.append({it.key(), it.value().label});
@@ -220,10 +211,9 @@ private:
                 worker.startSkillRouting(port, skills);
             };
         } else if (id == workspaceSearchPreset) {
-            if (!available(search_)) return missing();
+            if (!available(workspace_.literal) && !available(workspace_.query)) return missing();
             preset.strictText = true;
-            preset.lifetime = search_->lifetime;
-            preset.launch = [port = search_->service](Orchestration& worker) { worker.startWorkspaceSearch(port); };
+            preset.launch = [ports = workspace_](Orchestration& worker) { worker.startWorkspaceSearch(ports); };
         } else if (isSkillPreset(id)) {
             if (!available(skillModel_)) return missing();
             auto skill = skills_.constFind(id);
@@ -243,7 +233,7 @@ private:
     bool stopping(Run& run) const
     {
         if (retiring_ || lifetime_.isCancellationRequested() || run.caller.isCancellationRequested() ||
-            run.presetBinding.isCancellationRequested())
+            run.presetBinding.isCancellationRequested() || (run.orchestration && run.orchestration->workspaceProviderRetired()))
             run.stop.requestCancel();
         return run.input.cancel.isCancellationRequested();
     }
@@ -312,7 +302,7 @@ private:
     std::optional<BoundPort<DelegatedReviewPort>> review_;
     std::optional<BoundPort<SkillModelPort>> skillModel_;
     std::optional<BoundPort<SkillRoutingPort>> routing_;
-    std::optional<BoundPort<WorkspaceSearchToolPort>> search_;
+    WorkspaceSearchPorts workspace_;
     FrozenSkills skills_;
     bool canRouteSkills() const { return available(routing_) && available(skillModel_) && !skills_.isEmpty(); }
     QString workflowDirectory_;
@@ -388,6 +378,8 @@ Task publishAgent(pr::Context context)
     if (!routing.hasValue()) return pr::failedTask(routing.error());
     auto search = context.inject(optionalPreset(agent, workspaceSearchToolKey, &Agent::bindWorkspaceSearch));
     if (!search.hasValue()) return pr::failedTask(search.error());
+    auto query = context.inject(optionalPreset(agent, workspaceQueryToolKey, &Agent::bindWorkspaceQuery));
+    if (!query.hasValue()) return pr::failedTask(query.error());
     pr::Runtime workflow([agent](pr::Context ctx) {
         const auto gateway = ctx.consume<WorkflowMaterialPort>({workflowMaterialKey});
         if (!gateway.hasValue()) return pr::failedTask(gateway.error());

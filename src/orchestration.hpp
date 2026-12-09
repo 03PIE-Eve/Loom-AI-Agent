@@ -5,7 +5,7 @@
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/skills.hpp>
 #include <loom_ai/skill_routing.hpp>
-#include <loom_ai/workspace_search_tool.hpp>
+#include <loom_ai/workspace_query_tool.hpp>
 #include "skills_catalog.hpp"
 #include <QMap>
 #include <optional>
@@ -17,6 +17,21 @@ struct FrozenSkill {
 };
 using FrozenSkills = QMap<QString, FrozenSkill>;
 
+template<class Port> struct BoundPort {
+    plugin_runtime::ServiceRef<Port> service;
+    plugin_runtime::CancellationToken lifetime;
+};
+
+template<class Binding> bool available(const std::optional<Binding>& binding)
+{
+    return binding && !binding->lifetime.isCancellationRequested();
+}
+
+struct WorkspaceSearchPorts {
+    std::optional<BoundPort<loom_ai::ports::WorkspaceSearchToolPort>> literal;
+    std::optional<BoundPort<loom_ai::ports::WorkspaceQueryToolPort>> query;
+};
+
 // Owned on the Qt service thread until poll() reports the joined worker result.
 class Orchestration {
 public:
@@ -26,13 +41,14 @@ public:
                   loom_ai::ports::Update update, std::function<bool()> cancelled);
     ~Orchestration();
     void start();
-    void startWorkspaceSearch(plugin_runtime::ServiceRef<loom_ai::ports::WorkspaceSearchToolPort>);
+    void startWorkspaceSearch(WorkspaceSearchPorts);
     void startWorkflow(const WorkflowPorts&, const QString& directory);
     void startDelegatedReview(plugin_runtime::ServiceRef<loom_ai::ports::DelegatedReviewPort> gateway);
     void startSkill(plugin_runtime::ServiceRef<loom_ai::ports::SkillModelPort> gateway, QString token,
                     std::function<loom_ai::skills::Projection()> activate);
     void startSkillRouting(plugin_runtime::ServiceRef<loom_ai::ports::SkillRoutingPort>, FrozenSkills);
     bool answer(const QString& action, bool allow);
+    bool workspaceProviderRetired() const;
     std::optional<plugin_runtime::Result<loom_ai::ports::AgentReply>> poll();
 
 private:
