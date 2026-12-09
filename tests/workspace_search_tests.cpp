@@ -2,6 +2,7 @@
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/preset_policies.hpp>
 #include <loom_ai/workspace_query_tool.hpp>
+#include <loom_ai/workspace_read_tool.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -23,6 +24,9 @@ const auto regexPattern = QStringLiteral(R"(^(tag: "资料"|标题)\s*$)");
 const auto regexInclude = QStringLiteral("**/*.md");
 const auto globGeneration = QStringLiteral("workspace-glob-g3");
 const auto regexGeneration = QStringLiteral("workspace-regex-g5");
+const auto readGeneration = QStringLiteral("workspace-read-g12");
+const auto discoveredFile = QStringLiteral("selected/notes.md");
+const auto readBody = QStringLiteral(R"({"file":"selected/notes.md","first_line":19,"text":"read proof","truncated":true})");
 
 template<class Predicate> void wait(Predicate settled)
 {
@@ -77,6 +81,7 @@ public:
         CHECK(QThread::currentThread() == QCoreApplication::instance()->thread());
         ++calls[step.runId];
         CHECK(step.referencedMaterials.isEmpty());
+        if (step.runId.startsWith("read-")) return generateRead(step, delta, reply);
         const bool glob = step.runId.startsWith("glob");
         const bool regex = step.runId.startsWith("regex");
         if (step.runId == "ordinary") {
@@ -135,6 +140,49 @@ public:
         }
         return pr::completedTask();
     }
+
+private:
+    Task generateRead(const ModelStep& step, const Delta& delta, const std::shared_ptr<ModelReply>& reply)
+    {
+        const auto search = proposal(wireId, QString::fromUtf8(
+            QJsonDocument(QJsonObject{{"query", literalQuery}}).toJson(QJsonDocument::Compact)));
+        const auto file = step.runId == "read-foreign" ? QStringLiteral("other/notes.md") : discoveredFile;
+        const auto read = proposal(wireId, QString::fromUtf8(
+            QJsonDocument(QJsonObject{{"file", file}}).toJson(QJsonDocument::Compact)), workspaceReadToolName);
+        if (step.continuation.isEmpty()) {
+            CHECK(step.tools.size() == 1 && step.tools.front().name == workspaceSearchToolName);
+            reply->toolCalls = {step.runId == "read-first" ? read : search};
+            return pr::completedTask();
+        }
+
+        const auto checkExchange = [&](int index, const QJsonObject& call, const QString& body) {
+            const auto assistant = step.continuation.at(index).toObject();
+            const auto result = step.continuation.at(index + 1).toObject();
+            CHECK(assistant.value("role") == "assistant" && assistant.value("tool_calls").toArray() == QJsonArray{call});
+            CHECK(result.value("role") == "tool" && result.value("tool_call_id") == wireId && result.value("content") == body);
+        };
+        const bool empty = step.runId == "read-empty";
+        checkExchange(0, search, QString::fromUtf8(workspaceSearchToolBody(empty ? WorkspaceMatches{} : matches())));
+        if (step.continuation.size() == 2) {
+            if (empty || step.runId == "read-no-provider") CHECK(step.tools.isEmpty());
+            else CHECK(step.tools.size() == 1 && step.tools.front().name == workspaceReadToolName &&
+                       step.tools.front().generation == readGeneration);
+            if (!empty && step.runId != "read-no-provider" && step.runId != "read-skip") {
+                reply->toolCalls = {read};
+                return pr::completedTask();
+            }
+        } else {
+            CHECK(step.continuation.size() == 4 && step.tools.isEmpty());
+            checkExchange(2, read, readBody);
+            if (step.runId == "read-third") {
+                reply->toolCalls = {read};
+                return pr::completedTask();
+            }
+        }
+        reply->text = QStringLiteral("workspace answer");
+        if (delta) delta(reply->text);
+        return pr::completedTask();
+    }
 };
 
 class LegacyHarness final : public HarnessPort {
@@ -189,7 +237,7 @@ public:
         if (!allow) return gate.reject(pr::makeError(ErrorCode::OperationCancelled, "Denied"));
         ++approvals;
         const QStringList refs = run == "bad-reply" ? QStringList{"not-a-search-reference"} : QStringList{};
-        *output = {QString::fromUtf8(workspaceSearchToolBody(matches())), refs};
+        *output = {QString::fromUtf8(workspaceSearchToolBody(run == "read-empty" ? WorkspaceMatches{} : matches())), refs};
         return gate.resolve();
     }
 };
@@ -236,6 +284,38 @@ public:
         ++decisions;
         if (!allow) return gate.reject(pr::makeError(ErrorCode::OperationCancelled, "Denied"));
         *output = {queryBody(actions.last().query.kind), {}};
+        return gate.resolve();
+    }
+};
+
+class Read final : public WorkspaceReadToolPort {
+public:
+    QVector<WorkspaceReadAction> actions;
+    pr::Promise<void> gate;
+    pr::CancellationToken stop;
+    std::shared_ptr<ToolReply> output;
+
+    ToolDescription describe() const override { return workspaceReadToolDescription(readGeneration); }
+
+    Task execute(WorkspaceReadAction action, pr::CancellationToken cancel, Update update,
+                 std::shared_ptr<ToolReply> result) override
+    {
+        CHECK(QThread::currentThread() == QCoreApplication::instance()->thread());
+        CHECK(action.actionId == "step-2-action-1" && action.wireCallId == wireId &&
+              action.generation == readGeneration && action.relativeFile == discoveredFile);
+        actions.append(action);
+        stop = cancel;
+        output = std::move(result);
+        gate = {};
+        update({action.actionId, "approval_requested", QStringLiteral("Read discovered file?")});
+        return gate.task();
+    }
+
+    bool answer(const QString& run, const QString& action, bool allow) override
+    {
+        CHECK(!actions.isEmpty() && run == actions.last().runId && action == actions.last().actionId);
+        if (!allow) return gate.reject(pr::makeError(ErrorCode::OperationCancelled, "Denied"));
+        *output = {readBody, {}};
         return gate.resolve();
     }
 };
@@ -383,6 +463,69 @@ void exercise()
     model->catalog = QStringList{workspaceSearchToolName};
     rejected(run("regex-after-retire"), ErrorCode::DependencyMissing);
     CHECK(model->calls["regex-after-retire"] == 1);
+
+
+    auto legacyRead = awaitApproval("read-no-provider");
+    CHECK(decide("read-no-provider", approvals.last(), true));
+    wait([&] { return legacyRead.isReady(); });
+    CHECK(legacyRead.tryResult()->hasValue() && model->calls["read-no-provider"] == 2);
+
+    const auto read = std::make_shared<Read>();
+    auto readProvider = registry.stage<WorkspaceReadToolPort>({workspaceReadToolKey}, read).value();
+    CHECK(readProvider.publish().hasValue());
+    // Agent's optional binding is asynchronous. Probe readiness by running an
+    // existing search preset through its two model requests.
+    const auto awaitRead = [&](const QString& id) {
+        auto task = awaitApproval(id);
+        CHECK(approvals.last() == "step-1-action-1");
+        const auto count = approvals.size();
+        CHECK(decide(id, approvals.last(), true));
+        wait([&] { return approvals.size() == count + 1; });
+        CHECK(approvals.last() == "step-2-action-1" && model->calls[id] == 2 && !task.isReady());
+        CHECK(!decide(id, "step-1-action-1", true) && !decide(id, wireId, true));
+        return task;
+    };
+
+    const auto searchCount = search->actions.size();
+    rejected(run("read-first"), ErrorCode::DependencyMissing);
+    CHECK(model->calls["read-first"] == 1 && search->actions.size() == searchCount && read->actions.isEmpty());
+
+    for (const auto& id : {"read-skip", "read-empty"}) {
+        auto searchOnly = awaitApproval(id);
+        CHECK(decide(id, approvals.last(), true));
+        wait([&] { return searchOnly.isReady(); });
+        CHECK(searchOnly.tryResult()->hasValue() && model->calls[id] == 2 && read->actions.isEmpty());
+    }
+
+    auto foreign = awaitApproval("read-foreign");
+    const auto beforeForeign = approvals.size();
+    CHECK(decide("read-foreign", approvals.last(), true));
+    rejected(foreign, ErrorCode::AbiProtocol);
+    CHECK(model->calls["read-foreign"] == 2 && approvals.size() == beforeForeign && read->actions.isEmpty());
+
+    auto readSuccess = awaitRead("read-success");
+    CHECK(decide("read-success", approvals.last(), true));
+    wait([&] { return readSuccess.isReady(); });
+    CHECK(readSuccess.tryResult()->hasValue() && model->calls["read-success"] == 3 && output->references.isEmpty() &&
+          output->text == "workspace answer" && read->actions.size() == 1);
+
+    auto readDenied = awaitRead("read-denied");
+    CHECK(decide("read-denied", approvals.last(), false));
+    rejected(readDenied, ErrorCode::OperationCancelled);
+    CHECK(model->calls["read-denied"] == 2 && read->actions.size() == 2);
+
+    auto third = awaitRead("read-third");
+    CHECK(decide("read-third", approvals.last(), true));
+    rejected(third, ErrorCode::AbiProtocol);
+    CHECK(model->calls["read-third"] == 3 && read->actions.size() == 3);
+
+    auto readRetiring = awaitRead("read-retiring");
+    CHECK(readProvider.retire().hasValue());
+    wait([&] { return read->stop.isCancellationRequested(); });
+    CHECK(!decide("read-retiring", approvals.last(), true) && !readRetiring.isReady());
+    CHECK(read->gate.reject(pr::makeError(ErrorCode::OperationCancelled, "Provider retired")));
+    rejected(readRetiring, ErrorCode::OperationCancelled);
+    CHECK(model->calls["read-retiring"] == 2 && read->actions.size() == 4 && readProvider.release().hasValue());
 
     auto retiring = awaitApproval("retiring");
     CHECK(provider.retire().hasValue());

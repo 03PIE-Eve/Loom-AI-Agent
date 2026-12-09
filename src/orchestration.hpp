@@ -6,6 +6,7 @@
 #include <loom_ai/skills.hpp>
 #include <loom_ai/skill_routing.hpp>
 #include <loom_ai/workspace_query_tool.hpp>
+#include <loom_ai/workspace_read_tool.hpp>
 #include "skills_catalog.hpp"
 #include <QMap>
 #include <optional>
@@ -30,6 +31,7 @@ template<class Binding> bool available(const std::optional<Binding>& binding)
 struct WorkspaceSearchPorts {
     std::optional<BoundPort<loom_ai::ports::WorkspaceSearchToolPort>> literal;
     std::optional<BoundPort<loom_ai::ports::WorkspaceQueryToolPort>> query;
+    std::optional<BoundPort<loom_ai::ports::WorkspaceReadToolPort>> read;
 };
 
 // Owned on the Qt service thread until poll() reports the joined worker result.

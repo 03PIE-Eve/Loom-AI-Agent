@@ -73,6 +73,7 @@ public:
     void bindSkillRouting(std::optional<BoundPort<SkillRoutingPort>> value) { routing_ = std::move(value); }
     void bindWorkspaceSearch(std::optional<BoundPort<WorkspaceSearchToolPort>> value) { workspace_.literal = std::move(value); }
     void bindWorkspaceQuery(std::optional<BoundPort<WorkspaceQueryToolPort>> value) { workspace_.query = std::move(value); }
+    void bindWorkspaceRead(std::optional<BoundPort<WorkspaceReadToolPort>> value) { workspace_.read = std::move(value); }
     void bindWorkflow(WorkflowPorts ports) { workflow_ = std::move(ports); }
     void unbindWorkflow() { workflow_.reset(); }
 
@@ -380,6 +381,8 @@ Task publishAgent(pr::Context context)
     if (!search.hasValue()) return pr::failedTask(search.error());
     auto query = context.inject(optionalPreset(agent, workspaceQueryToolKey, &Agent::bindWorkspaceQuery));
     if (!query.hasValue()) return pr::failedTask(query.error());
+    auto read = context.inject(optionalPreset(agent, workspaceReadToolKey, &Agent::bindWorkspaceRead));
+    if (!read.hasValue()) return pr::failedTask(read.error());
     pr::Runtime workflow([agent](pr::Context ctx) {
         const auto gateway = ctx.consume<WorkflowMaterialPort>({workflowMaterialKey});
         if (!gateway.hasValue()) return pr::failedTask(gateway.error());
