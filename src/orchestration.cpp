@@ -4,6 +4,7 @@
 #include "workflow_ports.hpp"
 #include <QJsonDocument>
 #include <QObject>
+#include <QSet>
 #include <chrono>
 #include <future>
 #include <type_traits>
@@ -177,12 +178,13 @@ struct Orchestration::State final : OwnerWork {
     QVector<ToolDescription> advertised;
     QStringList references;
     QString actionId;
-    pr::CancellationToken workspaceActionLifetime;
+    QSet<QString> discoveredFiles;
+    pr::CancellationToken workspaceSearchLifetime, workspaceReadLifetime;
     std::function<bool(const QString&, bool)> workspaceAnswer;
 
     bool workspaceProviderRetired() const
     {
-        return workspace && (workspaceActionLifetime.isCancellationRequested() ||
+        return workspace && (workspaceSearchLifetime.isCancellationRequested() || workspaceReadLifetime.isCancellationRequested() ||
             (!available(workspace->literal) && !available(workspace->query)));
     }
 
@@ -230,14 +232,22 @@ struct Orchestration::State final : OwnerWork {
         if (advertised.isEmpty()) throw engine::Error(engine::Code::MissingTool, "Workspace search tools unavailable");
     }
 
-    std::vector<engine::Tool> catalog(bool firstStep = false)
+    std::vector<engine::Tool> catalog(int modelStep = 0)
     {
         checkAdmission();
         advertised.clear();
         std::vector<engine::Tool> tools;
         if (workspace) {
-            if (!firstStep) return tools;
-            workspaceCatalog();
+            if (modelStep == 1) workspaceCatalog();
+            else if (modelStep == 2 && !discoveredFiles.isEmpty() && available(workspace->read)) {
+                ToolDescription descriptor;
+                const auto access = workspace->read->service.withService([&](WorkspaceReadToolPort& port) { descriptor = port.describe(); });
+                if (!access.hasValue()) throw PortFailure{access.error()};
+                if (descriptor.name != workspaceReadToolName || descriptor.generation.isEmpty() ||
+                    descriptor.function.value("name") != descriptor.name)
+                    throw engine::Error(engine::Code::Protocol, "Invalid workspace read tool descriptor");
+                advertised.append(workspaceReadToolDescription(descriptor.generation));
+            }
             for (const auto& descriptor : advertised) tools.push_back(frameworkTool(descriptor));
             return tools;
         }
@@ -262,14 +272,15 @@ struct Orchestration::State final : OwnerWork {
         if (update) update({"agent.model." + QString::number(step), "progress", QStringLiteral("正在调用模型")});
         checkAdmission();
         auto output = std::make_shared<ModelReply>();
+        const int workspaceCallLimit = advertised.isEmpty() ? 0 : 1;
         ModelStep request{input.runId, messages.array(), advertised, references, input.cancel};
         return invoke([&] {
             return model.invoke([this, request = std::move(request), output](ModelPort& port) mutable {
                 return port.generate(std::move(request), stream(), output);
             });
-        }, [this, output, step] {
-            if (workspace && output->toolCalls.size() > (step == 1 ? 1 : 0))
-                throw engine::Error(engine::Code::Protocol, "A workspace search turn accepts one first-step tool call");
+        }, [this, output, workspaceCallLimit] {
+            if (workspace && output->toolCalls.size() > workspaceCallLimit)
+                throw engine::Error(engine::Code::Protocol, "A workspace model step accepts at most one advertised call");
             return engine::ModelReply{output->text.toStdString(),
                 QJsonDocument(output->toolCalls).toJson(QJsonDocument::Compact).toStdString()};
         });
@@ -301,9 +312,10 @@ struct Orchestration::State final : OwnerWork {
     std::future<std::string> executeWorkspace(const std::optional<BoundPort<Port>>& binding, Action action)
     {
         checkAdmission();
-        if (!available(binding)) throw engine::Error(engine::Code::Cancelled, "Selected workspace search provider retired");
+        if (!available(binding)) throw engine::Error(engine::Code::Cancelled, "Selected workspace tool provider retired");
         actionId = action.actionId;
-        workspaceActionLifetime = binding->lifetime;
+        if constexpr (std::is_same_v<Port, WorkspaceReadToolPort>) workspaceReadLifetime = binding->lifetime;
+        else workspaceSearchLifetime = binding->lifetime;
         workspaceAnswer = [this, service = binding->service](const QString& action, bool allow) {
             bool accepted = false;
             const auto access = service.withService([&](Port& port) { accepted = port.answer(input.runId, action, allow); });
@@ -317,9 +329,21 @@ struct Orchestration::State final : OwnerWork {
         }, [this, output] {
             if (workspaceProviderRetired()) throw engine::Error(engine::Code::Cancelled, "Workspace search provider retired");
             const auto bytes = output->text.toUtf8();
-            if (!output->references.isEmpty() || bytes.size() > maxWorkspaceToolResultBytes ||
-                !QJsonDocument::fromJson(bytes).isObject())
-                throw engine::Error(engine::Code::Protocol, "Invalid workspace search tool reply");
+            if (!output->references.isEmpty() || bytes.size() > maxWorkspaceToolResultBytes)
+                throw engine::Error(engine::Code::Protocol, "Invalid workspace tool reply");
+            const auto body = QJsonDocument::fromJson(bytes);
+            if (!body.isObject()) throw engine::Error(engine::Code::Protocol, "Invalid workspace tool reply");
+            if constexpr (!std::is_same_v<Port, WorkspaceReadToolPort>) {
+                if (available(workspace->read)) {
+                    const auto object = body.object();
+                    for (const auto* key : {"matches", "paths"}) {
+                        for (const auto& hit : object.value(key).toArray()) {
+                            const auto file = hit.toObject().value("file").toString();
+                            if (validWorkspaceReadPath(file)) discoveredFiles.insert(file);
+                        }
+                    }
+                }
+            }
             return bytes.toStdString();
         }, [this] { actionId.clear(); workspaceAnswer = {}; });
     }
@@ -330,6 +354,12 @@ struct Orchestration::State final : OwnerWork {
         const auto action = QString::fromStdString(id);
         const auto wire = QString::fromStdString(wireCall);
         const auto generation = QString::fromStdString(tool.generation);
+        if (tool.name == workspaceReadToolName) {
+            const auto file = workspaceReadToolArguments(QString::fromStdString(raw));
+            if (!file || !discoveredFiles.contains(*file))
+                throw engine::Error(engine::Code::Protocol, "Workspace read requires a file discovered by this Run");
+            return executeWorkspace(workspace->read, WorkspaceReadAction{input.runId, action, wire, generation, *file});
+        }
         if (tool.name != workspaceSearchToolName) {
             const auto query = workspaceQueryToolArguments(QString::fromStdString(tool.name), QString::fromStdString(raw));
             if (!query) throw engine::Error(engine::Code::Protocol, "Invalid workspace pattern query");
@@ -345,9 +375,8 @@ struct Orchestration::State final : OwnerWork {
     std::string runAgent(const std::string& prompt)
     {
         engine::Hooks hooks;
-        hooks.catalog = [this, first = true]() mutable {
-            const auto firstStep = std::exchange(first, false);
-            return onOwner([this, firstStep] { return catalog(firstStep); });
+        hooks.catalog = [this, step = 0]() mutable {
+            return onOwner([this, modelStep = ++step] { return catalog(modelStep); });
         };
         hooks.model = [this](int step, const std::string& continuation, const std::vector<engine::Tool>&) {
             return onOwner([&] { return generate(step, continuation); }).get();
