@@ -47,25 +47,9 @@ pr::ErrorCode codeFor(wf::Code code)
     }
     return pr::ErrorCode::CallbackFailed;
 }
-}
-
-struct Orchestration::State final : QObject {
-    State(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness, RunInput input,
-          bool offerMaterials, Delta delta, Update update, std::function<bool()> cancelled)
-        : model(std::move(model)), harness(std::move(harness)), input(std::move(input)),
-          offerMaterials(offerMaterials), delta(std::move(delta)), update(std::move(update)),
-          cancelled(std::move(cancelled)) {}
-
-    pr::ServiceRef<ModelPort> model;
-    pr::ServiceRef<HarnessPort> harness;
-    RunInput input;
-    bool offerMaterials;
-    Delta delta;
-    Update update;
+struct OwnerWork : QObject {
+    explicit OwnerWork(std::function<bool()> cancelled) : cancelled(std::move(cancelled)) {}
     std::function<bool()> cancelled;
-    QVector<ToolDescription> advertised;
-    QStringList references;
-    QString actionId;
     std::optional<Task> operation;
     std::function<void(const pr::Result<void>&)> deliver;
     std::future<pr::Result<QString>> worker;
@@ -89,13 +73,14 @@ struct Orchestration::State final : QObject {
         return result.get();
     }
 
-    template<typename Submit, typename F> auto invoke(Submit submit, F collect)
+    template<typename Submit, typename F> auto invoke(Submit submit, F collect, std::function<void()> settled = {})
     {
         using Value = std::invoke_result_t<F>;
         auto promise = std::make_shared<std::promise<Value>>();
         auto receipt = promise->get_future();
-        deliver = [promise, collect = std::move(collect)](const pr::Result<void>& result) {
+        deliver = [promise, collect = std::move(collect), settled = std::move(settled)](const pr::Result<void>& result) {
             try {
+                if (settled) settled();
                 if (!result.hasValue()) throw PortFailure{result.error()};
                 promise->set_value(collect());
             } catch (...) {
@@ -115,10 +100,57 @@ struct Orchestration::State final : QObject {
         const auto settled = operation->tryResult();
         if (!settled) return;
         operation.reset();
-        actionId.clear();
         auto notify = std::move(deliver);
         notify(*settled);
     }
+
+    void launch(std::function<std::string()> run)
+    {
+        using Result = pr::Result<QString>;
+        worker = std::async(std::launch::async, [run = std::move(run)] {
+            try {
+                const auto answer = QString::fromStdString(run());
+                if (answer.trimmed().isEmpty())
+                    return Result::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an empty answer"));
+                return Result::success(answer);
+            } catch (const PortFailure& failure) {
+                return Result::failure(failure.error);
+            } catch (const engine::Error& error) {
+                return Result::failure(pr::makeError(codeFor(error.code), error.what()));
+            } catch (const wf::Error& error) {
+                return Result::failure(pr::makeError(codeFor(error.code), error.what()));
+            } catch (const std::exception& error) {
+                return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, error.what()));
+            } catch (...) {
+                return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, "Agent callback failed"));
+            }
+        });
+    }
+
+    std::optional<pr::Result<QString>> pollResult()
+    {
+        settlePort();
+        if (!worker.valid() || worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return {};
+        return worker.get();
+    }
+};
+}
+
+struct Orchestration::State final : OwnerWork {
+    State(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness, RunInput input,
+          bool offerMaterials, Delta delta, Update update, std::function<bool()> cancelled)
+        : OwnerWork(std::move(cancelled)), model(std::move(model)), harness(std::move(harness)), input(std::move(input)),
+          offerMaterials(offerMaterials), delta(std::move(delta)), update(std::move(update)) {}
+
+    pr::ServiceRef<ModelPort> model;
+    pr::ServiceRef<HarnessPort> harness;
+    RunInput input;
+    bool offerMaterials;
+    Delta delta;
+    Update update;
+    QVector<ToolDescription> advertised;
+    QStringList references;
+    QString actionId;
 
     Delta stream()
     {
@@ -184,30 +216,7 @@ struct Orchestration::State final : QObject {
                 if (!references.contains(ref)) references.append(ref);
             }
             return returnText ? output->text.toStdString() : std::string{};
-        });
-    }
-
-    void launch(std::function<std::string()> run)
-    {
-        using Result = pr::Result<QString>;
-        worker = std::async(std::launch::async, [run = std::move(run)] {
-            try {
-                const auto answer = QString::fromStdString(run());
-                if (answer.trimmed().isEmpty())
-                    return Result::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an empty answer"));
-                return Result::success(answer);
-            } catch (const PortFailure& failure) {
-                return Result::failure(failure.error);
-            } catch (const engine::Error& error) {
-                return Result::failure(pr::makeError(codeFor(error.code), error.what()));
-            } catch (const wf::Error& error) {
-                return Result::failure(pr::makeError(codeFor(error.code), error.what()));
-            } catch (const std::exception& error) {
-                return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, error.what()));
-            } catch (...) {
-                return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, "Agent callback failed"));
-            }
-        });
+        }, [this] { actionId.clear(); });
     }
 
     std::string runAgent(const std::string& prompt)
@@ -446,9 +455,64 @@ bool Orchestration::answer(const QString& action, bool allow)
 std::optional<pr::Result<AgentReply>> Orchestration::poll()
 {
     auto& s = *state_;
-    s.settlePort();
-    if (!s.worker.valid() || s.worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return {};
-    const auto result = s.worker.get();
-    if (!result.hasValue()) return pr::Result<AgentReply>::failure(result.error());
-    return pr::Result<AgentReply>::success({result.value(), std::move(s.references)});
+    auto result = s.pollResult();
+    if (!result) return {};
+    if (!result->hasValue()) return pr::Result<AgentReply>::failure(result->error());
+    return pr::Result<AgentReply>::success({result->value(), std::move(s.references)});
+}
+
+struct GoalOrchestration::State final : OwnerWork {
+    State(GoalRoundId round, pr::CancellationToken token, std::function<bool()> cancelled)
+        : OwnerWork(std::move(cancelled)), round(std::move(round)), token(std::move(token)) {}
+
+    GoalRoundId round;
+    pr::CancellationToken token;
+    GoalRoundReply reply;
+
+    std::string complete(const pr::ServiceRef<GoalModelPort>& gateway)
+    {
+        engine::Hooks hooks;
+        hooks.catalog = [] { return std::vector<engine::Tool>{}; };
+        hooks.cancelled = cancelled;
+        hooks.model = [&](int step, const std::string& continuation, const std::vector<engine::Tool>&) {
+            if (step != 1 || continuation != "[]")
+                throw engine::Error(engine::Code::Protocol, "Unexpected goal model step");
+            reply = onOwner([&] {
+                checkAdmission();
+                auto output = std::make_shared<GoalRoundReply>();
+                return invoke([&] {
+                    return gateway.invoke([round = round, token = token, output](GoalModelPort& port) {
+                        return port.evaluate(round, token, output);
+                    });
+                }, [output] { return *output; });
+            }).get();
+            if (reply.disposition != GoalDisposition::Continue && reply.disposition != GoalDisposition::Complete &&
+                reply.disposition != GoalDisposition::Blocked)
+                throw engine::Error(engine::Code::Protocol, "Goal model returned an invalid disposition");
+            return engine::ModelReply{reply.report.toStdString(), "[]"};
+        };
+        const auto report = engine::run("Authorized conversation goal round", std::move(hooks));
+        if (QString::fromStdString(report) != reply.report)
+            throw engine::Error(engine::Code::Protocol, "Goal model report changed during orchestration");
+        return report;
+    }
+};
+
+GoalOrchestration::GoalOrchestration(GoalRoundId round, pr::CancellationToken cancel, std::function<bool()> cancelled)
+    : state_(std::make_unique<State>(std::move(round), std::move(cancel), std::move(cancelled))) {}
+
+GoalOrchestration::~GoalOrchestration() = default;
+
+void GoalOrchestration::start(pr::ServiceRef<GoalModelPort> gateway)
+{
+    auto* state = state_.get();
+    state->launch([state, gateway = std::move(gateway)] { return state->complete(gateway); });
+}
+
+std::optional<pr::Result<GoalRoundReply>> GoalOrchestration::poll()
+{
+    const auto result = state_->pollResult();
+    if (!result) return {};
+    if (!result->hasValue()) return pr::Result<GoalRoundReply>::failure(result->error());
+    return pr::Result<GoalRoundReply>::success(std::move(state_->reply));
 }

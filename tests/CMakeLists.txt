@@ -25,3 +25,8 @@ add_executable(loom_ai_skills_tests skills_tests.cpp)
 target_link_libraries(loom_ai_skills_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
 add_test(NAME loom_ai.skills COMMAND loom_ai_skills_tests)
 add_test(NAME loom_ai.skill_routing COMMAND loom_ai_skills_tests routing)
+
+add_executable(loom_ai_goal_round_tests goal_round_tests.cpp)
+target_link_libraries(loom_ai_goal_round_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+add_test(NAME loom_ai.goal_round COMMAND loom_ai_goal_round_tests)
+set_tests_properties(loom_ai.goal_round PROPERTIES TIMEOUT 30)

@@ -14,6 +14,12 @@ The root owns a child Runtime that requires the model and Harness services. The 
 
 The adapters queue model and tool operations onto the Qt service owner's thread and return their results to Wuwe. The owner event loop receives approvals and cancellation while a worker waits. Retirement closes admission, requests cancellation and drains accepted port calls, callbacks and workers before releasing their resources. A Run is limited to 16 model calls and 16 tool requests per model response.
 
+## Conversation goals
+
+The goal service is a separate child bound to `GoalModelPort`. A text goal can run without the Harness because the model receives an empty tool catalog. Reusing the material preset would tie text goals to the availability of execution and approval services. The goal adapter shares the owner-thread task bridge and `llm_agent_runner` with ordinary Agent runs.
+
+The LLM plugin admits one round and supplies the goal and approved reports through its model port. The Agent forwards the exact round identity, validates the returned disposition, and releases the report when Wuwe finishes. Cancelling an admitted round or retiring either endpoint requests cancellation and waits for the issued model call to settle. The LLM owns goal storage, the round budget and admission of any later round.
+
 ## Session presets
 
 The optional plan service generates a bounded list of proposed steps from admitted messages. The Agent advertises `plan` while this service is available, checks the typed response and publishes each returned step with a stable event ID. The final response contains the same checklist. These items describe proposed work and do not execute actions or report completion. An in-flight plan is cancelled when its provider retires. Other presets retain their original dependencies. The optional policies port reports whether each available preset accepts materials.
@@ -36,7 +42,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.12 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.14 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

@@ -2,6 +2,7 @@
 
 #include <loom_ai/ports.hpp>
 #include <loom_ai/delegated_review.hpp>
+#include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/skills.hpp>
 #include <loom_ai/skill_routing.hpp>
 #include "skills_catalog.hpp"
@@ -31,6 +32,19 @@ public:
     void startSkillRouting(plugin_runtime::ServiceRef<loom_ai::ports::SkillRoutingPort>, FrozenSkills);
     bool answer(const QString& action, bool allow);
     std::optional<plugin_runtime::Result<loom_ai::ports::AgentReply>> poll();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+class GoalOrchestration {
+public:
+    GoalOrchestration(loom_ai::ports::GoalRoundId round, plugin_runtime::CancellationToken cancel,
+                      std::function<bool()> cancelled);
+    ~GoalOrchestration();
+    void start(plugin_runtime::ServiceRef<loom_ai::ports::GoalModelPort> gateway);
+    std::optional<plugin_runtime::Result<loom_ai::ports::GoalRoundReply>> poll();
 
 private:
     struct State;

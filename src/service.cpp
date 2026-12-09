@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include "goal_service.hpp"
 #include "orchestration.hpp"
 #include "workflow_ports.hpp"
 #include <loom_ai/agent_presets.hpp>
@@ -403,5 +404,7 @@ plugin_runtime::Task<void> activateAgent(plugin_runtime::Context context)
         {ServiceOutput::of<AgentPort>({agentKey}), ServiceOutput::of<AgentPresetPort>({agentPresetsKey}),
          ServiceOutput::of<AgentPresetPoliciesPort>({agentPresetPoliciesKey})});
     const auto child = context.inject(runtime, context.config());
-    return child.hasValue() ? completedTask() : failedTask(child.error());
+    if (!child.hasValue()) return failedTask(child.error());
+    const auto goals = context.inject(goalRoundRuntime());
+    return goals.hasValue() ? completedTask() : failedTask(goals.error());
 }
