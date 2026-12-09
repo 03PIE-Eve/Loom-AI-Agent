@@ -14,6 +14,16 @@ namespace wf = loom_ai::workflow;
 using namespace loom_ai::ports;
 
 namespace {
+QString activateSkill(const QString& token, const std::function<loom_ai::skills::Projection()>& activate)
+{
+    const auto p = activate();
+    const auto instructions = QString::fromStdString(p.instructions);
+    if (skillPresetId(QString::fromStdString(p.id), QString::fromStdString(p.version),
+                      QString::fromStdString(p.activationHex), instructions) != token)
+        throw PortFailure{pr::makeError(pr::ErrorCode::ConfigConflict, "Skill activation changed")};
+    return instructions;
+}
+
 pr::ErrorCode codeFor(engine::Code code)
 {
     switch (code) {
@@ -302,11 +312,7 @@ struct Orchestration::State final : QObject {
                          const std::function<loom_ai::skills::Projection()>& activate)
     {
         if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Skill Run cancelled");
-        const auto projection = activate();
-        const auto instructions = QString::fromStdString(projection.instructions);
-        if (skillPresetId(QString::fromStdString(projection.id), QString::fromStdString(projection.version),
-                          QString::fromStdString(projection.activationHex), instructions) != token)
-            throw PortFailure{pr::makeError(pr::ErrorCode::ConfigConflict, "Skill activation changed")};
+        const auto instructions = activateSkill(token, activate);
         return onOwner([&] {
             checkAdmission();
             if (update) update({"skill.activated", "skill_activated", token});
@@ -316,6 +322,70 @@ struct Orchestration::State final : QObject {
                 });
             });
         }).get();
+    }
+
+    std::string routeSkill(const pr::ServiceRef<SkillRoutingPort>& gateway, const FrozenSkills& skills)
+    {
+        QVector<SkillRouteChoice> choices;
+        QMap<QString, QString> tokens;
+        QJsonArray names;
+        for (auto i = skills.cbegin(); i != skills.cend(); ++i) {
+            const auto name = skillRouteName(i.key());
+            if (name.isEmpty() || tokens.contains(name) || choices.size() >= maxSkillRouteChoices)
+                throw engine::Error(engine::Code::Protocol, "Invalid frozen Skill directory");
+            choices.append({name, i.key(), i->label});
+            tokens.insert(name, i.key());
+            names.append(name);
+        }
+        const QJsonObject field{{"type", "string"}, {"enum", names}};
+        const QJsonObject schema{{"type", "object"}, {"properties", QJsonObject{{"name", field}}},
+            {"required", QJsonArray{"name"}}, {"additionalProperties", false}};
+        const engine::Tool selector{"skill", "skill-routing-v1", "Select one advertised Skill by its exact name",
+            QJsonDocument(schema).toJson(QJsonDocument::Compact).toStdString()};
+        QString selected, instructions;
+        engine::Hooks hooks;
+        hooks.cancelled = cancelled;
+        hooks.catalog = [&] {
+            return selected.isEmpty() ? std::vector<engine::Tool>{selector} : std::vector<engine::Tool>{};
+        };
+        hooks.model = [&](int step, const std::string&, const std::vector<engine::Tool>&) {
+            if (step != (selected.isEmpty() ? 1 : 2))
+                throw engine::Error(engine::Code::Protocol, "Unexpected Skill model step");
+            return onOwner([&] {
+                checkAdmission();
+                auto output = std::make_shared<ModelReply>();
+                return invoke([&] {
+                    return gateway.invoke([this, choices, selected, instructions, output](SkillRoutingPort& port) {
+                        return selected.isEmpty() ? port.choose(input.runId, choices, input.cancel, stream(), output) :
+                            port.apply(input.runId, selected, instructions, input.cancel, stream(), output);
+                    });
+                }, [output, step] {
+                    if (output->toolCalls.size() > (step == 1 ? 1 : 0))
+                        throw engine::Error(engine::Code::Protocol, "A routed turn allows one Skill selection");
+                    return engine::ModelReply{output->text.toStdString(),
+                        QJsonDocument(output->toolCalls).toJson(QJsonDocument::Compact).toStdString()};
+                });
+            }).get();
+        };
+        // Wuwe calls this provider after validating the first response and
+        // waits for it to settle before requesting the next model step.
+        hooks.execute = [&](const std::string&, const engine::Tool&, const std::string& raw) {
+            const auto bytes = QByteArray::fromStdString(raw);
+            const auto args = QJsonDocument::fromJson(bytes).object();
+            const auto name = args.value("name").toString();
+            // A valid route name cannot contain a colon. Extra separators
+            // detect duplicate members that QJsonDocument otherwise coalesces.
+            if (!selected.isEmpty() || args.size() != 1 || bytes.count(':') != 1 || !tokens.contains(name))
+                throw engine::Error(engine::Code::Protocol, "Invalid or unadvertised Skill selection");
+            selected = tokens.value(name);
+            instructions = activateSkill(selected, skills.value(selected).activate);
+            onOwner([&] {
+                checkAdmission();
+                if (update) update({"skill.activated", "skill_activated", selected});
+            });
+            return std::string("activated");
+        };
+        return engine::run(input.prompt.toStdString(), std::move(hooks));
     }
 };
 
@@ -353,6 +423,14 @@ void Orchestration::startSkill(pr::ServiceRef<SkillModelPort> gateway, QString t
     auto* state = state_.get();
     state->launch([state, gateway = std::move(gateway), token = std::move(token), activate = std::move(activate)] {
         return state->runSkill(gateway, token, activate);
+    });
+}
+
+void Orchestration::startSkillRouting(pr::ServiceRef<SkillRoutingPort> gateway, FrozenSkills skills)
+{
+    auto* state = state_.get();
+    state->launch([state, gateway = std::move(gateway), skills = std::move(skills)] {
+        return state->routeSkill(gateway, skills);
     });
 }
 

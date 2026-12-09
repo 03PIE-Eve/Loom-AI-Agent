@@ -52,11 +52,6 @@ struct SelectedPreset {
     std::function<void(Orchestration&)> launch;
 };
 
-struct FrozenSkill {
-    QString label;
-    std::function<loom_ai::skills::Projection()> activate;
-};
-
 class Agent final : public AgentPort, public AgentPresetPort, public AgentPresetPoliciesPort {
 public:
     Agent(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness, QString directory,
@@ -84,6 +79,7 @@ public:
     void bindPlanning(std::optional<BoundPort<PlanningPort>> value) { planner_ = std::move(value); }
     void bindReview(std::optional<BoundPort<DelegatedReviewPort>> value) { review_ = std::move(value); }
     void bindSkills(std::optional<BoundPort<SkillModelPort>> value) { skillModel_ = std::move(value); }
+    void bindSkillRouting(std::optional<BoundPort<SkillRoutingPort>> value) { routing_ = std::move(value); }
     void bindWorkflow(WorkflowPorts ports) { workflow_ = std::move(ports); }
     void unbindWorkflow() { workflow_.reset(); }
 
@@ -101,6 +97,8 @@ public:
             result.append({QStringLiteral("material-workflow"), QStringLiteral("读取资料并生成摘要")});
         if (available(review_))
             result.append({QStringLiteral("delegated-review"), QStringLiteral("委派文字审阅")});
+        if (canRouteSkills())
+            result.append({QStringLiteral("skill-routing"), QStringLiteral("自动选择技能")});
         if (available(skillModel_))
             for (auto it = skills_.cbegin(); it != skills_.cend(); ++it) result.append({it.key(), it.value().label});
         return result;
@@ -210,6 +208,13 @@ private:
             preset.strictText = true;
             preset.lifetime = review_->lifetime;
             preset.launch = [port = review_->service](Orchestration& worker) { worker.startDelegatedReview(port); };
+        } else if (id == "skill-routing") {
+            if (!canRouteSkills()) return missing();
+            preset.strictText = true;
+            preset.lifetime = routing_->lifetime;
+            preset.launch = [port = routing_->service, skills = skills_](Orchestration& worker) {
+                worker.startSkillRouting(port, skills);
+            };
         } else if (isSkillPreset(id)) {
             if (!available(skillModel_)) return missing();
             auto skill = skills_.constFind(id);
@@ -297,7 +302,9 @@ private:
     std::optional<BoundPort<PlanningPort>> planner_;
     std::optional<BoundPort<DelegatedReviewPort>> review_;
     std::optional<BoundPort<SkillModelPort>> skillModel_;
-    QMap<QString, FrozenSkill> skills_;
+    std::optional<BoundPort<SkillRoutingPort>> routing_;
+    FrozenSkills skills_;
+    bool canRouteSkills() const { return available(routing_) && available(skillModel_) && !skills_.isEmpty(); }
     QString workflowDirectory_;
     std::optional<WorkflowPorts> workflow_;
     QHash<QString, Active> runs_;
@@ -364,6 +371,11 @@ Task publishAgent(pr::Context context)
     if (!review.hasValue()) return pr::failedTask(review.error());
     auto skills = context.inject(optionalPreset(agent, skillModelKey, &Agent::bindSkills));
     if (!skills.hasValue()) return pr::failedTask(skills.error());
+    // Revoking either the published Skill catalog or its model authority
+    // cancels the routing epoch, including a pending first-round decision.
+    auto routing = context.inject(optionalPreset(agent, skillRoutingKey, &Agent::bindSkillRouting), {},
+        {pr::ServiceRequirement::of<SkillModelPort>({skillModelKey})});
+    if (!routing.hasValue()) return pr::failedTask(routing.error());
     pr::Runtime workflow([agent](pr::Context ctx) {
         const auto gateway = ctx.consume<WorkflowMaterialPort>({workflowMaterialKey});
         if (!gateway.hasValue()) return pr::failedTask(gateway.error());

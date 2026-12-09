@@ -32,9 +32,11 @@ The “读取资料并生成摘要” preset uses Wuwe Planning to read one sele
 
 Restart the Agent instance to load a changed catalog. The selection identifies the precise version, resolved packages and projected instructions. Re-select a changed Skill before sending another message. Each package may have eight text resources and a 16 KiB manifest. The catalog accepts 32 local packages, and a resolved instruction set occupies at most 24 KiB. [Wuwe manifest example](https://github.com/lkimuk/Wuwe/blob/v1.0.0/examples/skills/review/skill.json)
 
+The “自动选择技能” preset asks the model to answer the current message directly or choose a single published Skill. The model receives the versioned names and labels before choosing. A selection activates its frozen Wuwe instruction set and makes one further model call. Separate versions have separate names such as `loom.summary@1.0.0`. The preset requires the Skill model and routing gateways. The timeline records the activated revision.
+
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.7 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.12 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

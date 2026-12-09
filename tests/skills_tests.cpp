@@ -3,6 +3,7 @@
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/preset_policies.hpp>
 #include <loom_ai/skills.hpp>
+#include <loom_ai/skill_routing.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -34,14 +35,14 @@ void write(const QString& name, const QByteArray& bytes)
 }
 
 void package(const QString& root, const QString& folder, const QString& id, QByteArray body,
-             QJsonObject requirements = {}, QString path = "SKILL.md", QString kind = "instructions")
+             QJsonObject requirements = {}, QString path = "SKILL.md", QString kind = "instructions", QString version = "1.2.3")
 {
     QDir dir(root + "/" + folder);
     CHECK(dir.mkpath("."));
     const auto hash = QCryptographicHash::hash(body, QCryptographicHash::Sha256).toHex();
     QJsonObject descriptor{{"id", "main"}, {"path", path}, {"kind", kind}, {"media_type", "text/markdown"},
                            {"size", body.size()}, {"sha256", QString::fromLatin1(hash)}};
-    QJsonObject manifest{{"schema_version", 1}, {"id", id}, {"name", id}, {"description", "Fixture"}, {"version", "1.2.3"},
+    QJsonObject manifest{{"schema_version", 1}, {"id", id}, {"name", id}, {"description", "Fixture"}, {"version", version},
         {"instructions", QJsonArray{"main"}}, {"resources", QJsonArray{descriptor}}, {"requires", requirements}};
     write(dir.filePath("skill.json"), QJsonDocument(manifest).toJson(QJsonDocument::Compact));
     write(dir.filePath("SKILL.md"), body);
@@ -260,11 +261,162 @@ void service()
     wait([&] { return close.isReady(); });
     CHECK(close.tryResult()->value().quiescent && scheduler->close().hasValue());
 }
+
+struct Router final : SkillRoutingPort {
+    QVector<SkillRouteChoice> choices;
+    int decisions = 0, applications = 0;
+    QString applied, instructions;
+    pr::CancellationToken held;
+    pr::Promise<void> gate;
+    pr::CancellationToken choosing;
+    pr::Promise<void> decisionGate;
+    Delta late;
+    static QJsonObject call(const QString& name, const QString& args, const QString& id = "original-id")
+    {
+        return {{"id", id}, {"type", "function"}, {"function", QJsonObject{{"name", name}, {"arguments", args}}}};
+    }
+    Task choose(QString run, QVector<SkillRouteChoice> catalog, pr::CancellationToken stop, Delta stream,
+                std::shared_ptr<ModelReply> out) override
+    {
+        choices = std::move(catalog); ++decisions;
+        if (run == "detach") { choosing = stop; return decisionGate.task(); }
+        if (run == "direct") { out->text = "plain answer"; stream(out->text); return pr::completedTask(); }
+        if (run == "denied") return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Run is not authorized"));
+        const auto name = run == "older" ? "local.notes@1.2.3" : run == "unknown" ? "private@1.0.0" : "local.notes@2.0.0";
+        auto args = QString::fromUtf8(QJsonDocument(QJsonObject{{"name", name}}).toJson(QJsonDocument::Compact));
+        if (run == "extra") args = R"({"name":"local.notes@2.0.0","instructions":"invented"})";
+        if (run == "duplicate-key") args = R"({"name":"local.notes@1.2.3","name":"local.notes@2.0.0"})";
+        out->toolCalls.append(call(run == "external" ? "read_file" : "skill", args));
+        if (run == "two") out->toolCalls.append(call("skill", args, "another-id"));
+        return pr::completedTask();
+    }
+    Task apply(QString run, QString preset, QString text, pr::CancellationToken stop, Delta stream,
+               std::shared_ptr<ModelReply> out) override
+    {
+        ++applications; applied = std::move(preset); instructions = std::move(text);
+        if (run == "repeat") out->toolCalls.append(call("skill", R"({"name":"local.notes@1.2.3"})"));
+        else if (run == "retire") { held = stop; late = std::move(stream); late("first"); return gate.task(); }
+        else { out->text = "routed answer"; stream(out->text); }
+        return pr::completedTask();
+    }
+};
+void routing()
+{
+    QTemporaryDir tmp;
+    package(tmp.path(), "old", "local.notes", "old instructions");
+    package(tmp.path(), "new", "local.notes", "new instructions", {}, "SKILL.md", "instructions", "2.0.0");
+    package(tmp.path(), "invalid", "private", "never route a tool", {}, "SKILL.md", "tool");
+    auto scheduler = std::make_shared<pr::qt::QtScheduler>();
+    pr::Kernel kernel(scheduler);
+    auto registry = kernel.services();
+    auto ordinary = std::make_shared<Gateway>();
+    auto model = registry.stage<ModelPort>({modelKey}, ordinary).value();
+    auto harness = registry.stage<HarnessPort>({harnessKey}, ordinary).value();
+    auto skill = registry.stage<SkillModelPort>({skillModelKey}, ordinary).value();
+    CHECK(model.publish().hasValue() && harness.publish().hasValue() && skill.publish().hasValue());
+    const auto runtime = kernel.registerPlugin("routing", activateAgent).value();
+    const auto cfg = QJsonDocument(QJsonObject{{"skillsDir", tmp.path()}}).toJson(QJsonDocument::Compact).toStdString();
+    auto mounted = kernel.mount(runtime, cfg).value();
+    wait([&] { return registry.find<AgentPresetPort>({agentPresetsKey}).hasValue(); });
+    auto presets = registry.find<AgentPresetPort>({agentPresetsKey}).value();
+    auto listed = [&] {
+        bool present = false;
+        CHECK(presets.withService([&](AgentPresetPort& p) {
+            for (const auto& item : p.presets()) if (item.id == "skill-routing") {
+                CHECK(item.label == QStringLiteral("自动选择技能")); present = true;
+            }
+        }).hasValue());
+        return present;
+    };
+    CHECK(!listed());
+    auto router = std::make_shared<Router>();
+    auto registration = registry.stage<SkillRoutingPort>({skillRoutingKey}, router).value();
+    CHECK(registration.publish().hasValue()); wait(listed);
+    const auto policies = registry.find<AgentPresetPoliciesPort>({agentPresetPoliciesKey}).value();
+    CHECK(policies.withService([](AgentPresetPoliciesPort& p) {
+        const auto all = p.policies();
+        CHECK(std::any_of(all.begin(), all.end(), [](const auto& i){ return i.id == "skill-routing" && !i.acceptsMaterials; }));
+    }).hasValue());
+    QStringList activated; QString streamed;
+    pr::CancellationSource caller;
+    std::shared_ptr<AgentReply> answer;
+    auto start = [&](QString id, QStringList material = {}) {
+        activated.clear(); streamed.clear(); caller = {}; answer = std::make_shared<AgentReply>();
+        return presets.invoke([&, id, material](AgentPresetPort& agent) {
+            return agent.start({{id, "current only", material, {}, caller.token()}, "skill-routing"},
+                [&](const QString& delta) { streamed += delta; }, [&, id](const PublicUpdate& update) {
+                    if (update.kind == "skill_activated") {
+                        CHECK(update.id == "skill.activated"); activated.append(update.text);
+                        if (id == "cancel-on-activation") caller.requestCancel();
+                    }
+                }, answer);
+        });
+    };
+    auto finish = [](Task task, std::optional<pr::ErrorCode> expected = {}) {
+        wait([&]{ return task.isReady(); });
+        if (expected) CHECK(!task.tryResult()->hasValue() && task.tryResult()->error().code == *expected);
+        else CHECK(task.tryResult()->hasValue());
+    };
+    finish(start("attachment", {"M"}), pr::ErrorCode::InvalidArgument);
+    CHECK(router->decisions == 0);
+    finish(start("direct"));
+    CHECK(answer->text == "plain answer" && streamed == answer->text && activated.isEmpty() && router->applications == 0);
+    QStringList names;
+    for (const auto& choice : router->choices) {
+        CHECK(choice.name == skillRouteName(choice.presetId) && !choice.label.isEmpty()); names.append(choice.name);
+    }
+    CHECK(names == QStringList({"local.notes@1.2.3", "local.notes@2.0.0", "loom.summary@1.0.0"}));
+    for (const auto& id : {"unknown", "extra", "duplicate-key", "two"})
+        { finish(start(id), pr::ErrorCode::AbiProtocol); CHECK(activated.isEmpty()); }
+    finish(start("external"), pr::ErrorCode::DependencyMissing);
+    finish(start("denied"), pr::ErrorCode::ConfigConflict);
+    CHECK(activated.isEmpty() && router->applications == 0);
+    finish(start("cancel-on-activation"), pr::ErrorCode::OperationCancelled);
+    CHECK(activated.size() == 1 && router->applications == 0);
+    // Changes on disk after publishing cannot replace the run's frozen package.
+    package(tmp.path(), "new", "local.notes", "changed after mount", {}, "SKILL.md", "instructions", "2.0.0");
+    finish(start("newer"));
+    CHECK(activated == QStringList{router->applied} && router->instructions == "new instructions");
+    CHECK(matchesSkillInstructions(router->applied, router->instructions) && answer->text == "routed answer");
+    finish(start("older"));
+    CHECK(activated == QStringList{router->applied} && router->instructions == "old instructions");
+    finish(start("repeat"), pr::ErrorCode::AbiProtocol);
+    CHECK(activated.size() == 1 && router->applications == 3);
+    const int decisions = router->decisions;
+    auto detaching = start("detach");
+    wait([&]{ return router->decisions > decisions; });
+    CHECK(skill.retire().hasValue());
+    wait([&]{ return !listed() && router->choosing.isCancellationRequested(); });
+    CHECK(!detaching.isReady());
+    router->decisionGate.resolve();
+    finish(detaching, pr::ErrorCode::OperationCancelled);
+    CHECK(activated.isEmpty() && router->applications == 3 && skill.release().hasValue());
+    skill = registry.stage<SkillModelPort>({skillModelKey}, ordinary).value();
+    CHECK(skill.publish().hasValue()); wait(listed);
+    auto active = start("retire");
+    wait([&]{ return streamed == "first"; });
+    auto stop = mounted.stop();
+    wait([&]{ return router->held.isCancellationRequested(); });
+    CHECK(!active.isReady() && !stop.isReady());
+    router->late("stale"); router->late = {}; router->gate.resolve();
+    finish(active, pr::ErrorCode::OperationCancelled);
+    wait([&]{ return stop.isReady(); });
+    CHECK(stop.tryResult()->value().quiescent && streamed == "first" && ordinary->calls == 0 && ordinary->other == 0);
+    CHECK(registration.retire().hasValue() && registration.release().hasValue());
+    CHECK(skill.retire().hasValue() && skill.release().hasValue());
+    CHECK(harness.retire().hasValue() && harness.release().hasValue());
+    CHECK(model.retire().hasValue() && model.release().hasValue());
+    auto close = kernel.close(); wait([&]{ return close.isReady(); });
+    CHECK(scheduler->close().hasValue());
+}
 }
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { packages(); service(); }
+    try {
+        if (app.arguments().contains("routing")) routing();
+        else { packages(); service(); }
+    }
     catch (const std::exception& e) { qCritical() << e.what(); return 1; }
     return 0;
 }

@@ -3,10 +3,17 @@
 #include <loom_ai/ports.hpp>
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/skills.hpp>
+#include <loom_ai/skill_routing.hpp>
 #include "skills_catalog.hpp"
+#include <QMap>
 #include <optional>
 
 struct WorkflowPorts;
+struct FrozenSkill {
+    QString label;
+    std::function<loom_ai::skills::Projection()> activate;
+};
+using FrozenSkills = QMap<QString, FrozenSkill>;
 
 // Owned on the Qt service thread until poll() reports the joined worker result.
 class Orchestration {
@@ -21,6 +28,7 @@ public:
     void startDelegatedReview(plugin_runtime::ServiceRef<loom_ai::ports::DelegatedReviewPort> gateway);
     void startSkill(plugin_runtime::ServiceRef<loom_ai::ports::SkillModelPort> gateway, QString token,
                     std::function<loom_ai::skills::Projection()> activate);
+    void startSkillRouting(plugin_runtime::ServiceRef<loom_ai::ports::SkillRoutingPort>, FrozenSkills);
     bool answer(const QString& action, bool allow);
     std::optional<plugin_runtime::Result<loom_ai::ports::AgentReply>> poll();
 
