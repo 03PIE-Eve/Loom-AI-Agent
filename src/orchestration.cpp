@@ -7,6 +7,7 @@
 #include <chrono>
 #include <future>
 #include <type_traits>
+#include <utility>
 
 namespace pr = plugin_runtime;
 namespace engine = loom_ai::engine;
@@ -14,6 +15,30 @@ namespace wf = loom_ai::workflow;
 using namespace loom_ai::ports;
 
 namespace {
+engine::Tool frameworkTool(const ToolDescription& tool)
+{
+    const auto schema = tool.function.value("parameters").toObject();
+    return {tool.name.toStdString(), tool.generation.toStdString(),
+            tool.function.value("description").toString().toStdString(),
+            QJsonDocument(schema).toJson(QJsonDocument::Compact).toStdString()};
+}
+
+bool oneQueryMember(const std::string& json)
+{
+    // The parsed object must have one string member. Check the original text
+    // as well, since the Qt parser retains only the last duplicate member.
+    bool quoted = false;
+    bool escaped = false;
+    int separators = 0;
+    for (const char ch : json) {
+        if (escaped) escaped = false;
+        else if (quoted && ch == '\\') escaped = true;
+        else if (ch == '"') quoted = !quoted;
+        else if (!quoted && ch == ':' && ++separators > 1) return false;
+    }
+    return separators == 1;
+}
+
 QString activateSkill(const QString& token, const std::function<loom_ai::skills::Projection()>& activate)
 {
     const auto p = activate();
@@ -144,6 +169,7 @@ struct Orchestration::State final : OwnerWork {
 
     pr::ServiceRef<ModelPort> model;
     pr::ServiceRef<HarnessPort> harness;
+    std::optional<pr::ServiceRef<WorkspaceSearchToolPort>> search;
     RunInput input;
     bool offerMaterials;
     Delta delta;
@@ -157,20 +183,28 @@ struct Orchestration::State final : OwnerWork {
         return [this](const QString& text) { if (delta && !cancelled()) delta(text); };
     }
 
-    std::vector<engine::Tool> catalog()
+    std::vector<engine::Tool> catalog(bool firstStep = false)
     {
         checkAdmission();
         advertised.clear();
         std::vector<engine::Tool> tools;
+        if (search) {
+            if (!firstStep) return tools;
+            ToolDescription descriptor;
+            const auto access = search->withService([&](WorkspaceSearchToolPort& port) { descriptor = port.describe(); });
+            if (!access.hasValue()) throw PortFailure{access.error()};
+            if (descriptor.name != workspaceSearchToolName || descriptor.generation.isEmpty() ||
+                descriptor.function.value("name").toString() != descriptor.name)
+                throw engine::Error(engine::Code::MissingTool, "Workspace search generation unavailable");
+            advertised.append(descriptor);
+            return {frameworkTool(descriptor)};
+        }
         if (!offerMaterials || input.materialIds.isEmpty()) return tools;
         const auto loaded = harness.withService([&](HarnessPort& port) {
             for (const auto& tool : port.tools()) {
                 if (tool.name != QStringLiteral("read_material") || tool.generation.isEmpty()) continue;
                 advertised.append(tool);
-                const auto schema = tool.function.value("parameters").toObject();
-                tools.push_back({tool.name.toStdString(), tool.generation.toStdString(),
-                    tool.function.value("description").toString().toStdString(),
-                    QJsonDocument(schema).toJson(QJsonDocument::Compact).toStdString()});
+                tools.push_back(frameworkTool(tool));
             }
         });
         if (!loaded.hasValue()) throw PortFailure{loaded.error()};
@@ -191,7 +225,9 @@ struct Orchestration::State final : OwnerWork {
             return model.invoke([this, request = std::move(request), output](ModelPort& port) mutable {
                 return port.generate(std::move(request), stream(), output);
             });
-        }, [output] {
+        }, [this, output, step] {
+            if (search && output->toolCalls.size() > (step == 1 ? 1 : 0))
+                throw engine::Error(engine::Code::Protocol, "A workspace search turn accepts one first-step tool call");
             return engine::ModelReply{output->text.toStdString(),
                 QJsonDocument(output->toolCalls).toJson(QJsonDocument::Compact).toStdString()};
         });
@@ -219,17 +255,50 @@ struct Orchestration::State final : OwnerWork {
         }, [this] { actionId.clear(); });
     }
 
+    std::future<std::string> executeSearch(const std::string& id, const engine::Tool& tool, const std::string& wireCall,
+                                          const QJsonObject& args, const std::string& raw)
+    {
+        checkAdmission();
+        const auto query = args.value("query").toString();
+        if (tool.name != workspaceSearchToolName || args.size() != 1 || !args.value("query").isString() ||
+            !oneQueryMember(raw) || query.trimmed().isEmpty() || query.size() > 160 ||
+            query.contains(QLatin1Char('\r')) || query.contains(QLatin1Char('\n')) || query.contains(QChar::Null))
+            throw engine::Error(engine::Code::Protocol, "Invalid workspace search query");
+        actionId = QString::fromStdString(id);
+        WorkspaceSearchAction action{input.runId, actionId, QString::fromStdString(wireCall),
+                                     QString::fromStdString(tool.generation), query};
+        auto output = std::make_shared<ToolReply>();
+        return invoke([&] {
+            return search->invoke([this, action = std::move(action), output](WorkspaceSearchToolPort& port) mutable {
+                return port.execute(std::move(action), input.cancel, update, output);
+            });
+        }, [output] {
+            const auto bytes = output->text.toUtf8();
+            if (!output->references.isEmpty() || bytes.size() > maxWorkspaceToolResultBytes ||
+                !QJsonDocument::fromJson(bytes).isObject())
+                throw engine::Error(engine::Code::Protocol, "Invalid workspace search tool reply");
+            return bytes.toStdString();
+        }, [this] { actionId.clear(); });
+    }
+
     std::string runAgent(const std::string& prompt)
     {
         engine::Hooks hooks;
-        hooks.catalog = [this] { return onOwner([this] { return catalog(); }); };
+        hooks.catalog = [this, first = true]() mutable {
+            const auto firstStep = std::exchange(first, false);
+            return onOwner([this, firstStep] { return catalog(firstStep); });
+        };
         hooks.model = [this](int step, const std::string& continuation, const std::vector<engine::Tool>&) {
             return onOwner([&] { return generate(step, continuation); }).get();
         };
-        hooks.execute = [this](const std::string& action, const engine::Tool& tool, const std::string& args) {
+        hooks.execute = [this](const std::string& action, const engine::Tool& tool, const std::string& args,
+                             const std::string& wireCallId) {
             const auto arguments = QJsonDocument::fromJson(QByteArray::fromStdString(args));
             if (!arguments.isObject()) throw engine::Error(engine::Code::Protocol, "Invalid tool arguments");
-            return onOwner([&] { return execute(action, tool, arguments.object(), true); }).get();
+            return onOwner([&] {
+                return search ? executeSearch(action, tool, wireCallId, arguments.object(), args) :
+                                execute(action, tool, arguments.object(), true);
+            }).get();
         };
         hooks.cancelled = cancelled;
         return engine::run(prompt, std::move(hooks));
@@ -378,7 +447,7 @@ struct Orchestration::State final : OwnerWork {
         };
         // Wuwe calls this provider after validating the first response and
         // waits for it to settle before requesting the next model step.
-        hooks.execute = [&](const std::string&, const engine::Tool&, const std::string& raw) {
+        hooks.execute = [&](const std::string&, const engine::Tool&, const std::string& raw, const std::string&) {
             const auto bytes = QByteArray::fromStdString(raw);
             const auto args = QJsonDocument::fromJson(bytes).object();
             const auto name = args.value("name").toString();
@@ -412,6 +481,12 @@ void Orchestration::start()
     state->launch([state, prompt = state->input.prompt.toStdString()] {
         return state->runAgent(prompt);
     });
+}
+
+void Orchestration::startWorkspaceSearch(pr::ServiceRef<WorkspaceSearchToolPort> service)
+{
+    state_->search = std::move(service);
+    start();
 }
 
 void Orchestration::startWorkflow(const WorkflowPorts& ports, const QString& directory)
@@ -448,7 +523,8 @@ bool Orchestration::answer(const QString& action, bool allow)
     auto& s = *state_;
     if (action.isEmpty() || action != s.actionId || s.cancelled()) return false;
     bool accepted = false;
-    const auto call = s.harness.withService([&](HarnessPort& port) { accepted = port.answer(s.input.runId, action, allow); });
+    const auto answer = [&](auto& port) { accepted = port.answer(s.input.runId, action, allow); };
+    const auto call = s.search ? s.search->withService(answer) : s.harness.withService(answer);
     return call.hasValue() && accepted;
 }
 

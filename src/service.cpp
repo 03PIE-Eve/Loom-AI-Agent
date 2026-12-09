@@ -81,6 +81,7 @@ public:
     void bindReview(std::optional<BoundPort<DelegatedReviewPort>> value) { review_ = std::move(value); }
     void bindSkills(std::optional<BoundPort<SkillModelPort>> value) { skillModel_ = std::move(value); }
     void bindSkillRouting(std::optional<BoundPort<SkillRoutingPort>> value) { routing_ = std::move(value); }
+    void bindWorkspaceSearch(std::optional<BoundPort<WorkspaceSearchToolPort>> value) { search_ = std::move(value); }
     void bindWorkflow(WorkflowPorts ports) { workflow_ = std::move(ports); }
     void unbindWorkflow() { workflow_.reset(); }
 
@@ -100,6 +101,8 @@ public:
             result.append({QStringLiteral("delegated-review"), QStringLiteral("委派文字审阅")});
         if (canRouteSkills())
             result.append({QStringLiteral("skill-routing"), QStringLiteral("自动选择技能")});
+        if (available(search_))
+            result.append({QString::fromLatin1(workspaceSearchPreset), QStringLiteral("查找工作区内容")});
         if (available(skillModel_))
             for (auto it = skills_.cbegin(); it != skills_.cend(); ++it) result.append({it.key(), it.value().label});
         return result;
@@ -216,6 +219,11 @@ private:
             preset.launch = [port = routing_->service, skills = skills_](Orchestration& worker) {
                 worker.startSkillRouting(port, skills);
             };
+        } else if (id == workspaceSearchPreset) {
+            if (!available(search_)) return missing();
+            preset.strictText = true;
+            preset.lifetime = search_->lifetime;
+            preset.launch = [port = search_->service](Orchestration& worker) { worker.startWorkspaceSearch(port); };
         } else if (isSkillPreset(id)) {
             if (!available(skillModel_)) return missing();
             auto skill = skills_.constFind(id);
@@ -304,6 +312,7 @@ private:
     std::optional<BoundPort<DelegatedReviewPort>> review_;
     std::optional<BoundPort<SkillModelPort>> skillModel_;
     std::optional<BoundPort<SkillRoutingPort>> routing_;
+    std::optional<BoundPort<WorkspaceSearchToolPort>> search_;
     FrozenSkills skills_;
     bool canRouteSkills() const { return available(routing_) && available(skillModel_) && !skills_.isEmpty(); }
     QString workflowDirectory_;
@@ -377,6 +386,8 @@ Task publishAgent(pr::Context context)
     auto routing = context.inject(optionalPreset(agent, skillRoutingKey, &Agent::bindSkillRouting), {},
         {pr::ServiceRequirement::of<SkillModelPort>({skillModelKey})});
     if (!routing.hasValue()) return pr::failedTask(routing.error());
+    auto search = context.inject(optionalPreset(agent, workspaceSearchToolKey, &Agent::bindWorkspaceSearch));
+    if (!search.hasValue()) return pr::failedTask(search.error());
     pr::Runtime workflow([agent](pr::Context ctx) {
         const auto gateway = ctx.consume<WorkflowMaterialPort>({workflowMaterialKey});
         if (!gateway.hasValue()) return pr::failedTask(gateway.error());

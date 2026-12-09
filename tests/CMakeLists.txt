@@ -30,3 +30,8 @@ add_executable(loom_ai_goal_round_tests goal_round_tests.cpp)
 target_link_libraries(loom_ai_goal_round_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
 add_test(NAME loom_ai.goal_round COMMAND loom_ai_goal_round_tests)
 set_tests_properties(loom_ai.goal_round PROPERTIES TIMEOUT 30)
+
+add_executable(loom_ai_workspace_search_tests workspace_search_tests.cpp)
+target_link_libraries(loom_ai_workspace_search_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+add_test(NAME loom_ai.agent_workspace_search COMMAND loom_ai_workspace_search_tests)
+set_tests_properties(loom_ai.agent_workspace_search PROPERTIES TIMEOUT 30)

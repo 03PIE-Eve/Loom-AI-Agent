@@ -89,7 +89,8 @@ public:
         try {
             checkCancellation();
             const auto& binding = bindings_.at(invocation.call_id);
-            return {.content = hooks_.execute(invocation.call_id, binding.tool, invocation.arguments_json)};
+            const auto& wireCallId = binding.wire.at("id").get_ref<const std::string&>();
+            return {.content = hooks_.execute(invocation.call_id, binding.tool, invocation.arguments_json, wireCallId)};
         } catch (...) {
             // Wuwe converts provider exceptions into model-visible tool
             // failures. Preserve Loom's original error across that boundary.

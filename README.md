@@ -32,6 +32,8 @@ The “委派文字审阅” preset appears when the LLM provides the delegated-
 
 The “读取资料并生成摘要” preset uses Wuwe Planning to read one selected document after approval and summarize it through the LLM gateway. It appears when the optional workflow and receipt services are available. An explicit retry for the same task reconciles any earlier read against Harness's journal. A confirmed read can be reused with the current model permission. An uncertain or refused read stops the workflow. Each task's checkpoint stores step state, receipt identity and digests. The Agent configuration can set an absolute `workflowDir`; the default is `loom-ai-agent/workflows` under the application's local data directory.
 
+The “查找工作区内容” preset requires the optional Harness workspace search port. Wuwe's first model request offers one literal search tool. The provider's original call ID travels with Wuwe's local action ID, so Harness and the model gateway can verify the same request across approval, execution and result delivery. The LLM owns the authorized directory and endpoint. Harness owns the approval and uses Files for search. The Agent rejects multiple proposed calls or material references in a search reply. The shared Wuwe runner still drives the follow-up request, with all tools withdrawn after the first request.
+
 ## Text Skills
 
 “结构化摘要 (1.0.0)” summarizes the current message. With a compatible LLM, it appears alongside any explicitly configured local Skills. Set the Agent instance's `skillsDir` to an absolute local drive folder containing trusted Skill packages. Each direct subfolder holds a Wuwe `skill.json` and the instruction files it declares. Each resource needs its exact raw UTF-8 byte count and SHA-256. The package may declare versioned dependencies on other admitted text Skills. Tool, capability and knowledge requirements, scripts and binary resources are rejected. Package errors are reported to the application log.
@@ -42,7 +44,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.14 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.15 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

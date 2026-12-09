@@ -24,7 +24,7 @@ struct Hooks {
     std::function<ModelReply(int step, const std::string& continuationJson,
                              const std::vector<Tool>& tools)> model;
     std::function<std::string(const std::string& actionId, const Tool& tool,
-                              const std::string& argumentsJson)> execute;
+                              const std::string& argumentsJson, const std::string& wireCallId)> execute;
     std::function<bool()> cancelled;
 };
 

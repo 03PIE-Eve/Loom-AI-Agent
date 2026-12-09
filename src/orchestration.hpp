@@ -5,6 +5,7 @@
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/skills.hpp>
 #include <loom_ai/skill_routing.hpp>
+#include <loom_ai/workspace_search_tool.hpp>
 #include "skills_catalog.hpp"
 #include <QMap>
 #include <optional>
@@ -25,6 +26,7 @@ public:
                   loom_ai::ports::Update update, std::function<bool()> cancelled);
     ~Orchestration();
     void start();
+    void startWorkspaceSearch(plugin_runtime::ServiceRef<loom_ai::ports::WorkspaceSearchToolPort>);
     void startWorkflow(const WorkflowPorts&, const QString& directory);
     void startDelegatedReview(plugin_runtime::ServiceRef<loom_ai::ports::DelegatedReviewPort> gateway);
     void startSkill(plugin_runtime::ServiceRef<loom_ai::ports::SkillModelPort> gateway, QString token,

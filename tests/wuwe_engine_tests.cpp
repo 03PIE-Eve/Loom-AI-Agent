@@ -36,6 +36,7 @@ void batchAndHistory()
 {
     auto hooks = baseHooks();
     std::vector<std::string> actions;
+    std::vector<std::string> wireCalls;
     const std::string text = std::string(7000, 'a') + "\n\t资料🌳\r\n";
     int catalogs = 0;
     hooks.catalog = [&] {
@@ -67,14 +68,16 @@ void batchAndHistory()
         CHECK(rows.at(4).toObject() == expectedTool("a"));
         return ModelReply{"done", "[]"};
     };
-    hooks.execute = [&](const std::string& action, const Tool& tool, const std::string& args) {
+    hooks.execute = [&](const std::string& action, const Tool& tool, const std::string& args, const std::string& wireCallId) {
         CHECK(tool.generation == (actions.size() < 2 ? "1" : "2"));
         CHECK(args == "{ \"materialId\": \"M\" }");
         actions.push_back(action);
+        wireCalls.push_back(wireCallId);
         return text;
     };
     CHECK(run("test", hooks) == "done");
     CHECK((actions == std::vector<std::string>{"step-1-action-1", "step-1-action-2", "step-2-action-1"}));
+    CHECK((wireCalls == std::vector<std::string>{"a", "b", "a"}));
     CHECK(catalogs == 3);
 }
 
@@ -85,7 +88,7 @@ void rejectsBeforeContinuing(const QJsonArray& proposal, const std::string& cont
     int models = 0;
     int tools = 0;
     hooks.model = [&](int, const auto&, const auto&) { ++models; return propose(proposal); };
-    hooks.execute = [&](const auto&, const auto&, const auto&) { ++tools; return content; };
+    hooks.execute = [&](const auto&, const auto&, const auto&, const auto&) { ++tools; return content; };
     try {
         run("test", hooks);
         throw std::runtime_error("expected framework run to fail");
@@ -112,7 +115,7 @@ void failuresAndBounds()
     int attempts = 0;
     auto hooks = baseHooks();
     hooks.model = [&](int, const auto&, const auto&) { ++models; return propose({call("a"), call("b")}); };
-    hooks.execute = [&](const auto& id, const auto&, const auto&) -> std::string {
+    hooks.execute = [&](const auto& id, const auto&, const auto&, const auto&) -> std::string {
         ++attempts;
         throw Denied{id};
     };
@@ -135,7 +138,7 @@ void cancelDuringTool()
     int models = 0;
     hooks.cancelled = [&] { return cancelled.load(); };
     hooks.model = [&](int, const auto&, const auto&) { ++models; return propose({call("a")}); };
-    hooks.execute = [&](const auto&, const auto&, const auto&) {
+    hooks.execute = [&](const auto&, const auto&, const auto&, const auto&) {
         started.set_value();
         settle.wait();
         return std::string("late tool result");
@@ -170,7 +173,7 @@ void timeoutDuringPhysicalExit()
     auto hooks = baseHooks();
     int models = 0;
     hooks.model = [&](int, const auto&, const auto&) { ++models; return propose({call("a")}); };
-    hooks.execute = [&](const auto&, const auto&, const auto&) -> std::string {
+    hooks.execute = [&](const auto&, const auto&, const auto&, const auto&) -> std::string {
         thread_local ExitProbe probe{entering, released};
         throw std::system_error(downstream.result());
     };
