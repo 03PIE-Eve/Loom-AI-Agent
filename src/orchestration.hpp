@@ -3,6 +3,7 @@
 #include <loom_ai/ports.hpp>
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/reminder_proposal.hpp>
 #include <loom_ai/skills.hpp>
 #include <loom_ai/skill_routing.hpp>
 #include <loom_ai/workspace_query_tool.hpp>
@@ -65,6 +66,18 @@ public:
     ~GoalOrchestration();
     void start(plugin_runtime::ServiceRef<loom_ai::ports::GoalModelPort> gateway);
     std::optional<plugin_runtime::Result<loom_ai::ports::GoalRoundReply>> poll();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+class ReminderProposalOrchestration {
+public:
+    ReminderProposalOrchestration(QString id, plugin_runtime::CancellationToken cancel, std::function<bool()> cancelled);
+    ~ReminderProposalOrchestration();
+    void start(plugin_runtime::ServiceRef<loom_ai::ports::ReminderProposalModelPort> gateway);
+    std::optional<plugin_runtime::Result<loom_ai::ports::ReminderProposal>> poll();
 
 private:
     struct State;

@@ -20,6 +20,10 @@ The goal service is a separate child bound to `GoalModelPort`. A text goal can r
 
 The LLM plugin admits one round and supplies the goal and approved reports through its model port. The Agent forwards the exact round identity, validates the returned disposition, and releases the report when Wuwe finishes. Cancelling an admitted round or retiring either endpoint requests cancellation and waits for the issued model call to settle. The LLM owns goal storage, the round budget and admission of any later round.
 
+## Conversation reminder proposals
+
+The optional reminder proposal service runs one Wuwe decision with an empty tool catalog. It forwards only an admitted request ID to the LLM gateway, checks the typed decision and returns it to the session owner. The session owner presents the proposed operation for confirmation. Harness owns reminder edits and delivery. Cancelling the request or retiring the model gateway drains the admitted model call before releasing the proposal service.
+
 ## Session presets
 
 The optional plan service generates a bounded list of proposed steps from admitted messages. The Agent advertises `plan` while this service is available, checks the typed response and publishes each returned step with a stable event ID. The final response contains the same checklist. These items describe proposed work and do not execute actions or report completion. An in-flight plan is cancelled when its provider retires. Other presets retain their original dependencies. The optional policies port reports whether each available preset accepts materials.
