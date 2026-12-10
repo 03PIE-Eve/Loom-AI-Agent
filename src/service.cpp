@@ -1,5 +1,6 @@
 #include "service.hpp"
 #include "goal_service.hpp"
+#include "reminder_service.hpp"
 #include "orchestration.hpp"
 #include "workflow_ports.hpp"
 #include <loom_ai/agent_presets.hpp>
@@ -412,5 +413,7 @@ plugin_runtime::Task<void> activateAgent(plugin_runtime::Context context)
     const auto child = context.inject(runtime, context.config());
     if (!child.hasValue()) return failedTask(child.error());
     const auto goals = context.inject(goalRoundRuntime());
-    return goals.hasValue() ? completedTask() : failedTask(goals.error());
+    if (!goals.hasValue()) return failedTask(goals.error());
+    const auto reminders = context.inject(reminderProposalRuntime());
+    return reminders.hasValue() ? completedTask() : failedTask(reminders.error());
 }

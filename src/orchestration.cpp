@@ -130,6 +130,35 @@ struct OwnerWork : QObject {
         notify(*settled);
     }
 
+    template<class Port, class Identity, class Reply, class Validate>
+    std::string completeModel(const char* prompt, const pr::ServiceRef<Port>& gateway, const Identity& identity,
+                              const pr::CancellationToken& token, Reply& reply, Validate validate)
+    {
+        std::string outputText;
+        engine::Hooks hooks;
+        hooks.catalog = [] { return std::vector<engine::Tool>{}; };
+        hooks.cancelled = cancelled;
+        hooks.model = [&](int step, const std::string& continuation, const std::vector<engine::Tool>&) {
+            if (step != 1 || continuation != "[]")
+                throw engine::Error(engine::Code::Protocol, "Unexpected prepared model step");
+            reply = onOwner([&] {
+                checkAdmission();
+                auto output = std::make_shared<Reply>();
+                return invoke([&] {
+                    return gateway.invoke([identity, token, output](Port& port) {
+                        return port.evaluate(identity, token, output);
+                    });
+                }, [output] { return *output; });
+            }).get();
+            outputText = validate(reply);
+            return engine::ModelReply{outputText, "[]"};
+        };
+        auto result = engine::run(prompt, std::move(hooks));
+        if (result != outputText)
+            throw engine::Error(engine::Code::Protocol, "Prepared model output changed during orchestration");
+        return result;
+    }
+
     void launch(std::function<std::string()> run)
     {
         using Result = pr::Result<QString>;
@@ -643,30 +672,13 @@ struct GoalOrchestration::State final : OwnerWork {
 
     std::string complete(const pr::ServiceRef<GoalModelPort>& gateway)
     {
-        engine::Hooks hooks;
-        hooks.catalog = [] { return std::vector<engine::Tool>{}; };
-        hooks.cancelled = cancelled;
-        hooks.model = [&](int step, const std::string& continuation, const std::vector<engine::Tool>&) {
-            if (step != 1 || continuation != "[]")
-                throw engine::Error(engine::Code::Protocol, "Unexpected goal model step");
-            reply = onOwner([&] {
-                checkAdmission();
-                auto output = std::make_shared<GoalRoundReply>();
-                return invoke([&] {
-                    return gateway.invoke([round = round, token = token, output](GoalModelPort& port) {
-                        return port.evaluate(round, token, output);
-                    });
-                }, [output] { return *output; });
-            }).get();
-            if (reply.disposition != GoalDisposition::Continue && reply.disposition != GoalDisposition::Complete &&
-                reply.disposition != GoalDisposition::Blocked)
-                throw engine::Error(engine::Code::Protocol, "Goal model returned an invalid disposition");
-            return engine::ModelReply{reply.report.toStdString(), "[]"};
-        };
-        const auto report = engine::run("Authorized conversation goal round", std::move(hooks));
-        if (QString::fromStdString(report) != reply.report)
-            throw engine::Error(engine::Code::Protocol, "Goal model report changed during orchestration");
-        return report;
+        return completeModel("Authorized conversation goal round", gateway, round, token, reply,
+            [](const GoalRoundReply& reply) {
+                if (reply.disposition != GoalDisposition::Continue && reply.disposition != GoalDisposition::Complete &&
+                    reply.disposition != GoalDisposition::Blocked)
+                    throw engine::Error(engine::Code::Protocol, "Goal model returned an invalid disposition");
+                return reply.report.toStdString();
+            });
     }
 };
 
@@ -687,4 +699,92 @@ std::optional<pr::Result<GoalRoundReply>> GoalOrchestration::poll()
     if (!result) return {};
     if (!result->hasValue()) return pr::Result<GoalRoundReply>::failure(result->error());
     return pr::Result<GoalRoundReply>::success(std::move(state_->reply));
+}
+
+namespace {
+bool reminderAlias(const QString& value)
+{
+    if (value.size() < 2 || value.size() > 9 || value.front() != 'R' ||
+        value.at(1) < '1' || value.at(1) > '9') return false;
+    for (int index = 2; index < value.size(); ++index) {
+        const auto ch = value.at(index);
+        if (ch < '0' || ch > '9') return false;
+    }
+    return true;
+}
+
+bool validReminderTiming(const ReminderTiming& value)
+{
+    if (value.calendar) {
+        const auto kind = value.calendar->kind;
+        return value.firstAtUtcMs == 0 && value.intervalMs == 0 &&
+            (kind == ReminderCalendarKind::Daily || kind == ReminderCalendarKind::Weekly || kind == ReminderCalendarKind::Cron);
+    }
+    return value.firstAtUtcMs > 0 && (value.intervalMs == 0 || value.intervalMs >= minimumReminderIntervalMs);
+}
+
+std::string reminderDecision(const ReminderProposal& proposal)
+{
+    const auto& edit = proposal.edit;
+    const bool hasTitle = !edit.title.isEmpty();
+    const bool hasPrompt = !edit.prompt.isEmpty();
+    const bool changed = hasTitle || hasPrompt || edit.timing;
+    if ((!hasTitle || !edit.title.trimmed().isEmpty()) &&
+        (!hasPrompt || !edit.prompt.trimmed().isEmpty()) &&
+        (!edit.timing || validReminderTiming(*edit.timing))) {
+        switch (proposal.kind) {
+        case ReminderProposalKind::List:
+            if (proposal.target.isEmpty() && !changed) return "list";
+            break;
+        case ReminderProposalKind::Create:
+            if (proposal.target.isEmpty() && hasTitle && hasPrompt && edit.timing) return "create";
+            break;
+        case ReminderProposalKind::Update:
+            if (reminderAlias(proposal.target) && changed) return "update";
+            break;
+        case ReminderProposalKind::Cancel:
+            if (reminderAlias(proposal.target) && !changed) return "cancel";
+            break;
+        case ReminderProposalKind::Clarify:
+            if (proposal.target.isEmpty() && !changed && !proposal.message.trimmed().isEmpty()) return "clarify";
+            break;
+        }
+    }
+    throw engine::Error(engine::Code::Protocol, "Invalid reminder proposal");
+}
+}
+
+struct ReminderProposalOrchestration::State final : OwnerWork {
+    State(QString id, pr::CancellationToken token, std::function<bool()> cancelled)
+        : OwnerWork(std::move(cancelled)), id(std::move(id)), token(std::move(token)) {}
+
+    QString id;
+    pr::CancellationToken token;
+    ReminderProposal reply;
+
+    std::string complete(const pr::ServiceRef<ReminderProposalModelPort>& gateway)
+    {
+        // Wuwe completes one proposal decision; the session owner alone receives the typed candidate.
+        return completeModel("Authorized conversation reminder proposal", gateway, id, token, reply, reminderDecision);
+    }
+};
+
+ReminderProposalOrchestration::ReminderProposalOrchestration(QString id, pr::CancellationToken cancel,
+                                                             std::function<bool()> cancelled)
+    : state_(std::make_unique<State>(std::move(id), std::move(cancel), std::move(cancelled))) {}
+
+ReminderProposalOrchestration::~ReminderProposalOrchestration() = default;
+
+void ReminderProposalOrchestration::start(pr::ServiceRef<ReminderProposalModelPort> gateway)
+{
+    auto* state = state_.get();
+    state->launch([state, gateway = std::move(gateway)] { return state->complete(gateway); });
+}
+
+std::optional<pr::Result<ReminderProposal>> ReminderProposalOrchestration::poll()
+{
+    const auto result = state_->pollResult();
+    if (!result) return {};
+    if (!result->hasValue()) return pr::Result<ReminderProposal>::failure(result->error());
+    return pr::Result<ReminderProposal>::success(std::move(state_->reply));
 }
