@@ -14,6 +14,8 @@ The root owns a child Runtime that requires the model and Harness services. The 
 
 The adapters queue model and tool operations onto the Qt service owner's thread and return their results to Wuwe. The owner event loop receives approvals and cancellation while a worker waits. Retirement closes admission, requests cancellation and drains accepted port calls, callbacks and workers before releasing their resources. A Run is limited to 16 model calls and 16 tool requests per model response.
 
+With Loom AI LLM 0.36.0 or later, ordinary analysis, materials and workspace search turns can measure each Wuwe model step before generation. The Agent reserves output space and can omit older complete question–answer pairs. The LLM retains the newest pair, current prompt and verified tool continuation. On a supported route the Agent generates from the latest measured request. Older LLM plugins and Replay use the existing model route.
+
 ## Conversation goals
 
 The goal service is a separate child bound to `GoalModelPort`. A text goal can run without the Harness because the model receives an empty tool catalog. Reusing the material preset would tie text goals to the availability of execution and approval services. The goal adapter shares the owner-thread task bridge and `llm_agent_runner` with ordinary Agent runs.
@@ -48,7 +50,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.19 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.24 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

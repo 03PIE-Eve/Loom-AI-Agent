@@ -3,6 +3,7 @@
 #include "reminder_service.hpp"
 #include "orchestration.hpp"
 #include "workflow_ports.hpp"
+#include <loom_ai/agent_context.hpp>
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/planning.hpp>
 #include <loom_ai/preset_policies.hpp>
@@ -33,6 +34,7 @@ struct Run {
     std::unique_ptr<Orchestration> orchestration;
     std::shared_ptr<PlanReply> plan;
     pr::CancellationToken presetBinding;
+    pr::CancellationToken contextBinding;
     std::optional<Task> planningTask;
 };
 
@@ -41,6 +43,7 @@ struct SelectedPreset {
     bool strictText = false;
     pr::CancellationToken lifetime;
     std::optional<pr::ServiceRef<PlanningPort>> planner;
+    std::optional<BoundPort<AgentContextPort>> context;
     std::function<void(Orchestration&)> launch;
 };
 
@@ -69,6 +72,7 @@ public:
 
     void bindLifetime(pr::CancellationToken token) { lifetime_ = std::move(token); }
     void bindPlanning(std::optional<BoundPort<PlanningPort>> value) { planner_ = std::move(value); }
+    void bindContext(std::optional<BoundPort<AgentContextPort>> value) { context_ = std::move(value); }
     void bindReview(std::optional<BoundPort<DelegatedReviewPort>> value) { review_ = std::move(value); }
     void bindSkills(std::optional<BoundPort<SkillModelPort>> value) { skillModel_ = std::move(value); }
     void bindSkillRouting(std::optional<BoundPort<SkillRoutingPort>> value) { routing_ = std::move(value); }
@@ -126,6 +130,7 @@ public:
             return pr::failedTask(cancelled());
         auto run = std::make_shared<Run>();
         run->presetBinding = preset.lifetime;
+        if (preset.context) run->contextBinding = preset.context->lifetime;
         if (preset.planner) run->plan = std::make_shared<PlanReply>();
         if (!preset.materials) {
             input.snapshots.clear();
@@ -149,12 +154,13 @@ public:
                 });
             } else {
                 // Tokens alone cross the thread boundary; mutable Run state stays on the owner.
-                auto cancelled = [stop = run->input.cancel, caller = run->caller, owner = lifetime_, preset = run->presetBinding] {
+                auto cancelled = [stop = run->input.cancel, caller = run->caller, owner = lifetime_,
+                                  preset = run->presetBinding, context = run->contextBinding] {
                     return stop.isCancellationRequested() || caller.isCancellationRequested() ||
-                           owner.isCancellationRequested() || preset.isCancellationRequested();
+                           owner.isCancellationRequested() || preset.isCancellationRequested() || context.isCancellationRequested();
                 };
                 run->orchestration = std::make_unique<Orchestration>(model_, harness_, run->input, preset.materials,
-                    std::move(run->delta), std::move(run->update), std::move(cancelled));
+                    std::move(run->delta), std::move(run->update), std::move(cancelled), preset.context);
                 preset.launch(*run->orchestration);
             }
         } catch (...) {
@@ -188,6 +194,7 @@ private:
         SelectedPreset preset;
         if (id.isEmpty() || id == "materials" || id == "analysis") {
             preset.materials = id != "analysis";
+            preset.context = context_;
             preset.launch = [](Orchestration& worker) { worker.start(); };
         } else if (id == "plan") {
             if (!available(planner_)) return missing();
@@ -215,6 +222,7 @@ private:
         } else if (id == workspaceSearchPreset) {
             if (!available(workspace_.literal) && !available(workspace_.query)) return missing();
             preset.strictText = true;
+            preset.context = context_;
             preset.launch = [ports = workspace_](Orchestration& worker) { worker.startWorkspaceSearch(ports); };
         } else if (isSkillPreset(id)) {
             if (!available(skillModel_)) return missing();
@@ -235,7 +243,8 @@ private:
     bool stopping(Run& run) const
     {
         if (retiring_ || lifetime_.isCancellationRequested() || run.caller.isCancellationRequested() ||
-            run.presetBinding.isCancellationRequested() || (run.orchestration && run.orchestration->workspaceProviderRetired()))
+            run.presetBinding.isCancellationRequested() || run.contextBinding.isCancellationRequested() ||
+            (run.orchestration && run.orchestration->workspaceProviderRetired()))
             run.stop.requestCancel();
         return run.input.cancel.isCancellationRequested();
     }
@@ -301,6 +310,7 @@ private:
     pr::ServiceRef<ModelPort> model_;
     pr::ServiceRef<HarnessPort> harness_;
     std::optional<BoundPort<PlanningPort>> planner_;
+    std::optional<BoundPort<AgentContextPort>> context_;
     std::optional<BoundPort<DelegatedReviewPort>> review_;
     std::optional<BoundPort<SkillModelPort>> skillModel_;
     std::optional<BoundPort<SkillRoutingPort>> routing_;
@@ -369,6 +379,8 @@ Task publishAgent(pr::Context context)
     if (!policyPort.hasValue()) return pr::failedTask(policyPort.error());
     auto bound = context.inject(optionalPreset(agent, planningKey, &Agent::bindPlanning));
     if (!bound.hasValue()) return pr::failedTask(bound.error());
+    auto meter = context.inject(optionalPreset(agent, agentContextKey, &Agent::bindContext));
+    if (!meter.hasValue()) return pr::failedTask(meter.error());
     auto review = context.inject(optionalPreset(agent, delegatedReviewKey, &Agent::bindReview));
     if (!review.hasValue()) return pr::failedTask(review.error());
     auto skills = context.inject(optionalPreset(agent, skillModelKey, &Agent::bindSkills));
