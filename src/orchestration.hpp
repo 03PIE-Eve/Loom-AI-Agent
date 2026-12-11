@@ -1,6 +1,7 @@
 #pragma once
 
 #include <loom_ai/ports.hpp>
+#include <loom_ai/agent_context.hpp>
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/reminder_proposal.hpp>
@@ -41,7 +42,8 @@ public:
     Orchestration(plugin_runtime::ServiceRef<loom_ai::ports::ModelPort> model,
                   plugin_runtime::ServiceRef<loom_ai::ports::HarnessPort> harness,
                   loom_ai::ports::RunInput input, bool offerMaterials, loom_ai::ports::Delta delta,
-                  loom_ai::ports::Update update, std::function<bool()> cancelled);
+                  loom_ai::ports::Update update, std::function<bool()> cancelled,
+                  std::optional<BoundPort<loom_ai::ports::AgentContextPort>> context = {});
     ~Orchestration();
     void start();
     void startWorkspaceSearch(WorkspaceSearchPorts);

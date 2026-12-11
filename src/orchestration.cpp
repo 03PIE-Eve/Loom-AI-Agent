@@ -5,6 +5,7 @@
 #include <QJsonDocument>
 #include <QObject>
 #include <QSet>
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <type_traits>
@@ -193,9 +194,10 @@ struct OwnerWork : QObject {
 
 struct Orchestration::State final : OwnerWork {
     State(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness, RunInput input,
-          bool offerMaterials, Delta delta, Update update, std::function<bool()> cancelled)
+          bool offerMaterials, Delta delta, Update update, std::function<bool()> cancelled,
+          std::optional<BoundPort<AgentContextPort>> context)
         : OwnerWork(std::move(cancelled)), model(std::move(model)), harness(std::move(harness)), input(std::move(input)),
-          offerMaterials(offerMaterials), delta(std::move(delta)), update(std::move(update)) {}
+          offerMaterials(offerMaterials), delta(std::move(delta)), update(std::move(update)), context(std::move(context)) {}
 
     pr::ServiceRef<ModelPort> model;
     pr::ServiceRef<HarnessPort> harness;
@@ -210,6 +212,12 @@ struct Orchestration::State final : OwnerWork {
     QSet<QString> discoveredFiles;
     pr::CancellationToken workspaceSearchLifetime, workspaceReadLifetime;
     std::function<bool(const QString&, bool)> workspaceAnswer;
+    const std::optional<BoundPort<AgentContextPort>> context;
+    struct ContextBounds { int limit; int availableOmissions; };
+    // Only the Wuwe worker updates budget policy for this Run.
+    std::optional<ContextBounds> contextBounds;
+    int retainedOmissions = 0;
+    bool contextUnsupported = false;
 
     bool workspaceProviderRetired() const
     {
@@ -217,17 +225,21 @@ struct Orchestration::State final : OwnerWork {
             (!available(workspace->literal) && !available(workspace->query)));
     }
 
+    bool contextProviderRetired() const { return context && context->lifetime.isCancellationRequested(); }
+
     void checkAdmission() const
     {
         OwnerWork::checkAdmission();
         if (workspaceProviderRetired())
             throw engine::Error(engine::Code::Cancelled, "Workspace search provider retired");
+        if (contextProviderRetired())
+            throw engine::Error(engine::Code::Cancelled, "Agent context provider retired");
     }
 
     Delta stream()
     {
         return [this](const QString& text) {
-            if (delta && !cancelled() && !workspaceProviderRetired()) delta(text);
+            if (delta && !cancelled() && !workspaceProviderRetired() && !contextProviderRetired()) delta(text);
         };
     }
 
@@ -292,18 +304,105 @@ struct Orchestration::State final : OwnerWork {
         return tools;
     }
 
-    std::future<engine::ModelReply> generate(int step, const std::string& continuation)
+    ModelStep modelStep(const std::string& continuation) const
     {
         checkAdmission();
         const auto messages = QJsonDocument::fromJson(QByteArray::fromStdString(continuation));
         if (!messages.isArray())
             throw PortFailure{pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid framework continuation")};
+        return {input.runId, messages.array(), advertised, references, input.cancel};
+    }
+
+    std::future<AgentContextMeasurement> measure(ModelStep request, int omittedPairs)
+    {
+        checkAdmission();
+        auto output = std::make_shared<AgentContextMeasurement>();
+        return invoke([&] {
+            return context->service.invoke([request = std::move(request), omittedPairs, output](AgentContextPort& port) mutable {
+                return port.measure(std::move(request), omittedPairs, output);
+            });
+        }, [this, output] {
+            checkAdmission();
+            return *output;
+        });
+    }
+
+    AgentContextMeasurement measureCandidate(const ModelStep& request, int omittedPairs)
+    {
+        auto result = onOwner([&] { return measure(request, omittedPairs); }).get();
+        if (!result.supported) {
+            if (contextBounds || !result.preparedCall.isEmpty())
+                throw engine::Error(engine::Code::Protocol, "Agent context metering support changed during the Run");
+            return result;
+        }
+        if (result.contextLimit <= 0 || result.promptTokens <= 0 || result.availableOmissions < omittedPairs ||
+            (result.promptTokens < result.contextLimit) != !result.preparedCall.isEmpty() ||
+            (!result.preparedCall.isEmpty() && result.preparedCall.trimmed().isEmpty()))
+            throw engine::Error(engine::Code::Protocol, "Invalid Agent context measurement");
+        if (!contextBounds) contextBounds = ContextBounds{result.contextLimit, result.availableOmissions};
+        else if (result.contextLimit != contextBounds->limit || result.availableOmissions != contextBounds->availableOmissions)
+            throw engine::Error(engine::Code::Protocol, "The admitted Agent context range or budget changed");
+        return result;
+    }
+
+    QString prepareMeasuredCall(const ModelStep& request)
+    {
+        if (!context || contextUnsupported) return {};
+        auto candidate = measureCandidate(request, retainedOmissions);
+        if (!candidate.supported) {
+            contextUnsupported = true;
+            return {};
+        }
+        const int limit = contextBounds->limit;
+        const int inputBudget = limit - std::clamp(limit / 8, 1, 256);
+        if (candidate.promptTokens <= inputBudget) return candidate.preparedCall;
+
+        int low = retainedOmissions;
+        int high = contextBounds->availableOmissions;
+        if (low == high)
+            throw engine::Error(engine::Code::Limit, "The Agent context leaves too little room for a model reply");
+        candidate = measureCandidate(request, high);
+        if (candidate.promptTokens > inputBudget)
+            throw engine::Error(engine::Code::Limit, "The Agent context leaves too little room for a model reply");
+
+        // Refine the fit with at most four additional probes. A probe replaces
+        // the preceding receipt, so only the latest fitting request may launch.
+        constexpr int maximumMidpointProbes = 4;
+        int last = high;
+        int fittingTokens = candidate.promptTokens;
+        for (int probe = 0; probe < maximumMidpointProbes && high - low > 1; ++probe) {
+            last = low + (high - low) / 2;
+            candidate = measureCandidate(request, last);
+            if (candidate.promptTokens <= inputBudget) {
+                high = last;
+                fittingTokens = candidate.promptTokens;
+            } else {
+                low = last;
+            }
+        }
+        if (last != high) {
+            candidate = measureCandidate(request, high);
+            if (candidate.promptTokens != fittingTokens)
+                throw engine::Error(engine::Code::Protocol, "The selected Agent context measurement changed");
+        }
+        retainedOmissions = high;
+        return candidate.preparedCall;
+    }
+
+    std::future<engine::ModelReply> generate(int step, ModelStep request, QString preparedCall)
+    {
+        checkAdmission();
         if (update) update({"agent.model." + QString::number(step), "progress", QStringLiteral("正在调用模型")});
         checkAdmission();
         auto output = std::make_shared<ModelReply>();
-        const int workspaceCallLimit = advertised.isEmpty() ? 0 : 1;
-        ModelStep request{input.runId, messages.array(), advertised, references, input.cancel};
+        const int workspaceCallLimit = request.tools.isEmpty() ? 0 : 1;
         return invoke([&] {
+            if (!preparedCall.isEmpty()) {
+                return context->service.invoke([this, runId = std::move(request.runId), cancel = request.cancel,
+                                                receipt = std::move(preparedCall), output](AgentContextPort& port) mutable {
+                    return port.generateMeasured(std::move(runId), std::move(receipt), std::move(cancel), stream(), output);
+                });
+            }
             return model.invoke([this, request = std::move(request), output](ModelPort& port) mutable {
                 return port.generate(std::move(request), stream(), output);
             });
@@ -408,7 +507,9 @@ struct Orchestration::State final : OwnerWork {
             return onOwner([this, modelStep = ++step] { return catalog(modelStep); });
         };
         hooks.model = [this](int step, const std::string& continuation, const std::vector<engine::Tool>&) {
-            return onOwner([&] { return generate(step, continuation); }).get();
+            auto request = onOwner([&] { return modelStep(continuation); });
+            auto preparedCall = prepareMeasuredCall(request);
+            return onOwner([&] { return generate(step, std::move(request), std::move(preparedCall)); }).get();
         };
         hooks.execute = [this](const std::string& action, const engine::Tool& tool, const std::string& args,
                              const std::string& wireCallId) {
@@ -588,9 +689,9 @@ struct Orchestration::State final : OwnerWork {
 
 Orchestration::Orchestration(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness,
                              RunInput input, bool offerMaterials, Delta delta, Update update,
-                             std::function<bool()> cancelled)
+                             std::function<bool()> cancelled, std::optional<BoundPort<AgentContextPort>> context)
     : state_(std::make_unique<State>(std::move(model), std::move(harness), std::move(input),
-                                    offerMaterials, std::move(delta), std::move(update), std::move(cancelled))) {}
+                                    offerMaterials, std::move(delta), std::move(update), std::move(cancelled), std::move(context))) {}
 
 Orchestration::~Orchestration() = default;
 
