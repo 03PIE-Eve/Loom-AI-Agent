@@ -533,15 +533,14 @@ struct Orchestration::State final : OwnerWork {
         return wf::run(scope, hooks);
     }
 
-    std::string runDelegatedReview(const pr::ServiceRef<DelegatedReviewPort>& gateway, const QString& directory)
+    template<class Submit>
+    std::string runDelegatedChild(dg::Role role, const QString& directory, const QString& skillToken, Submit submit)
     {
-        if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Delegated review cancelled");
-        const auto child = delegatedReviewChildId(input.runId);
-        const auto childId = child.toStdString();
-        dg::ReviewReceipt receipt(directory, input.runId, child);
-        bool childStarted = false;
-        bool childCompleted = false;
+        if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Delegated task cancelled");
+        const auto child = dg::childIdForRole(input.runId, role, skillToken);
+        dg::ReviewReceipt receipt(directory, input.runId, child, role, skillToken);
         const auto publish = [&](dg::Event event) {
+            if (role != dg::Role::Reviewer) return;
             onOwner([&] {
                 if (!update || cancelled()) return;
                 if (event == dg::Event::Started) update({"delegation.started", "delegation_started", child});
@@ -550,31 +549,22 @@ struct Orchestration::State final : OwnerWork {
         };
         dg::Hooks hooks;
         hooks.cancelled = cancelled;
-        hooks.update = [&](dg::Event event, const std::string& id) {
-            if (id != childId) throw engine::Error(engine::Code::Protocol, "Unexpected delegated child identity");
+        hooks.update = [&](dg::Event event, const std::string&) {
             if (event == dg::Event::Started) {
                 receipt.markStarted();
                 publish(event);
-                childStarted = true;
-            } else childCompleted = true;
+            }
         };
-        hooks.review = [&](const std::string& id) {
-            if (!childStarted || id != childId)
-                throw engine::Error(engine::Code::Protocol, "Delegated review has no matching started child");
+        hooks.review = [&](const std::string&) {
             return onOwner([&] {
-                return textOnly([&](const auto& out) {
-                    return gateway.invoke([this, child, out](DelegatedReviewPort& p) {
-                        return p.review(input.runId, child, input.cancel, stream(), out);
-                    });
-                });
+                return textOnly([&](const auto& out) { return submit(child, out); });
             }).get();
         };
 
         std::string answer;
         try {
-            answer = dg::run(input.runId.toStdString(), childId, hooks);
-            if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Delegated review cancelled");
-            if (!childCompleted) throw engine::Error(engine::Code::Protocol, "Wuwe did not complete the delegated child");
+            answer = dg::run(role, input.runId.toStdString(), child.toStdString(), hooks);
+            if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Delegated task cancelled");
         } catch (const PortFailure& error) {
             receipt.settle(cancelled() || error.error.code == pr::ErrorCode::OperationCancelled
                 ? dg::ReceiptStatus::Cancelled : dg::ReceiptStatus::Failed);
@@ -586,6 +576,15 @@ struct Orchestration::State final : OwnerWork {
         receipt.settle(dg::ReceiptStatus::Completed);
         publish(dg::Event::Completed);
         return answer;
+    }
+
+    std::string runDelegatedReview(const pr::ServiceRef<DelegatedReviewPort>& gateway, const QString& directory)
+    {
+        return runDelegatedChild(dg::Role::Reviewer, directory, {}, [&](const QString& child, const auto& out) {
+            return gateway.invoke([this, child, out](DelegatedReviewPort& port) {
+                return port.review(input.runId, child, input.cancel, stream(), out);
+            });
+        });
     }
 
     template<class Submit> std::future<std::string> textOnly(Submit submit)
@@ -600,19 +599,22 @@ struct Orchestration::State final : OwnerWork {
     }
 
     std::string runSkill(const pr::ServiceRef<SkillModelPort>& gateway, const QString& token,
-                         const std::function<loom_ai::skills::Projection()>& activate)
+                         const std::function<loom_ai::skills::Projection()>& activate, const QString& directory)
     {
         if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Skill Run cancelled");
         const auto instructions = activateSkill(token, activate);
-        return onOwner([&] {
-            checkAdmission();
+        const auto submit = [&](const auto& out) {
             if (update) update({"skill.activated", "skill_activated", token});
-            return textOnly([&](const auto& out) {
-                return gateway.invoke([this, token, instructions, out](SkillModelPort& port) {
-                    return port.generateWithSkill(input.runId, token, instructions, input.cancel, stream(), out);
-                });
+            checkAdmission();
+            return gateway.invoke([this, token, instructions, out](SkillModelPort& port) {
+                return port.generateWithSkill(input.runId, token, instructions, input.cancel, stream(), out);
             });
-        }).get();
+        };
+        if (dg::supportsSummaryRole(token)) {
+            return runDelegatedChild(dg::Role::Summarizer, directory, token,
+                [&](const QString&, const auto& out) { return submit(out); });
+        }
+        return onOwner([&] { return textOnly(submit); }).get();
     }
 
     std::string routeSkill(const pr::ServiceRef<SkillRoutingPort>& gateway, const FrozenSkills& skills)
@@ -717,11 +719,12 @@ void Orchestration::startDelegatedReview(pr::ServiceRef<DelegatedReviewPort> gat
 }
 
 void Orchestration::startSkill(pr::ServiceRef<SkillModelPort> gateway, QString token,
-                              std::function<loom_ai::skills::Projection()> activate)
+                              std::function<loom_ai::skills::Projection()> activate, QString directory)
 {
     auto* state = state_.get();
-    state->launch([state, gateway = std::move(gateway), token = std::move(token), activate = std::move(activate)] {
-        return state->runSkill(gateway, token, activate);
+    state->launch([state, gateway = std::move(gateway), token = std::move(token), activate = std::move(activate),
+                   directory = std::move(directory)] {
+        return state->runSkill(gateway, token, activate, directory);
     });
 }
 
