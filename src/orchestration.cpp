@@ -1,6 +1,7 @@
 #include "orchestration.hpp"
 #include "delegated_review.hpp"
 #include "delegated_review_receipt.hpp"
+#include "goal_control_engine.hpp"
 #include "owner_port_work.hpp"
 #include "wuwe_engine.hpp"
 #include "workflow_ports.hpp"
@@ -798,6 +799,64 @@ std::optional<pr::Result<GoalRoundReply>> GoalOrchestration::poll()
     if (!result) return {};
     if (!result->hasValue()) return pr::Result<GoalRoundReply>::failure(result->error());
     return pr::Result<GoalRoundReply>::success(std::move(state_->reply));
+}
+
+struct GoalControlOrchestration::State final : OwnerWork {
+    State(GoalControlScope scope, pr::CancellationToken token, std::function<bool()> cancelled)
+        : OwnerWork(std::move(cancelled)), scope(std::move(scope)), token(std::move(token)) {}
+
+    GoalControlScope scope;
+    pr::CancellationToken token;
+    GoalControlRoundResult reply;
+
+    template<class Output, class Input>
+    Output callOwner(const pr::ServiceRef<GoalControlModelPort>& gateway, Input input,
+                     Task (GoalControlModelPort::*method)(Input, pr::CancellationToken, std::shared_ptr<Output>))
+    {
+        return onOwner([this, &gateway, input = std::move(input), method]() mutable {
+            checkAdmission();
+            auto output = std::make_shared<Output>();
+            return invoke([&] {
+                return gateway.invoke([input = std::move(input), token = token, output, method](GoalControlModelPort& port) mutable {
+                    return (port.*method)(std::move(input), token, output);
+                });
+            }, [output] { return *output; });
+        }).get();
+    }
+
+    std::string complete(const pr::ServiceRef<GoalControlModelPort>& gateway)
+    {
+        reply = engine::runGoalControl(scope, {
+            [this, &gateway](GoalControlStep step) {
+                return callOwner(gateway, std::move(step), &GoalControlModelPort::generate);
+            },
+            [this, &gateway](GoalControlCall call) {
+                return callOwner(gateway, std::move(call), &GoalControlModelPort::invokeTool);
+            },
+            cancelled
+        });
+        return reply.reply.report.toStdString();
+    }
+};
+
+GoalControlOrchestration::GoalControlOrchestration(GoalControlScope scope, pr::CancellationToken cancel,
+                                                   std::function<bool()> cancelled)
+    : state_(std::make_unique<State>(std::move(scope), std::move(cancel), std::move(cancelled))) {}
+
+GoalControlOrchestration::~GoalControlOrchestration() = default;
+
+void GoalControlOrchestration::start(pr::ServiceRef<GoalControlModelPort> gateway)
+{
+    auto* state = state_.get();
+    state->launch([state, gateway = std::move(gateway)] { return state->complete(gateway); });
+}
+
+std::optional<pr::Result<GoalControlRoundResult>> GoalControlOrchestration::poll()
+{
+    const auto result = state_->pollResult();
+    if (!result) return {};
+    if (!result->hasValue()) return pr::Result<GoalControlRoundResult>::failure(result->error());
+    return pr::Result<GoalControlRoundResult>::success(std::move(state_->reply));
 }
 
 namespace {
