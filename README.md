@@ -36,6 +36,12 @@ The optional `PlanReviewPort` is a separate child with a dependency on `Planning
 
 The session owner persists the draft and the explicit decision in scoped history. After a restart, the Agent can reconstruct its single gated checklist publication step from the digest of the exact saved draft. Approval advances that Wuwe step and rejection returns without executing it. The decision stage uses no model or tool calls. The session owner applies the accepted result to history once. Retirement cancels and drains work already issued. The ordinary `plan` preset retains its existing entry point and checklist. [Shared contract](https://github.com/03PIE-Eve/Loom-AI-LLM/blob/ffb7e94db30c82cc74fce381e7af9b77bf3500f5/contracts/include/loom_ai/plan_review.hpp)
 
+## User questions
+
+The optional `UserQuestionPort` is available when a compatible session owner supplies `UserQuestionModelPort`. Wuwe can return final text or suspend a Run at the local `ask_user_question` tool. A batch supports single and multiple choices, custom text, and an explicit skip. The Agent resumes from the same checkpoint with the exact admitted answers and restores the original provider tool call IDs. The model gateway remains responsible for admitting each model request.
+
+Wuwe keeps its checkpoint in the Agent's private SQLite journal. Waiting uses no running model request or worker. A provider restart preserves completed waits at the same storage location. An explicit cancellation retires the matching pending batch. The instance's optional `questionJournalDir` is an absolute journal directory. Its default is `loom-ai-agent/questions` under the application's local data directory. [Shared contract](https://github.com/03PIE-Eve/Loom-AI-LLM/blob/3e2d1f1942e8e3fc3e6e850a96a83fe086393fa1/contracts/include/loom_ai/user_question.hpp) · [SQLite sources](third_party/sqlite/README.md)
+
 ## Preset policies and tools
 
 The Agent owns the preset catalog and selects the policy once when it accepts a Run. The LLM page stores the conversation preference and records the accepted preset with the Run. The `materials` policy offers `read_material` when the Harness advertises it. Each model step captures the current generation, and the Harness checks generation and permission again before execution. The `analysis` policy accepts messages alone and supplies an empty tool catalog. Both policies reject calls outside their advertised catalog. Unknown preset IDs fail before a model request.

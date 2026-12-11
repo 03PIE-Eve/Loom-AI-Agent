@@ -1,5 +1,6 @@
 #include "orchestration.hpp"
 #include "delegated_review.hpp"
+#include "owner_port_work.hpp"
 #include "wuwe_engine.hpp"
 #include "workflow_ports.hpp"
 #include <QJsonDocument>
@@ -74,62 +75,9 @@ pr::ErrorCode codeFor(wf::Code code)
     }
     return pr::ErrorCode::CallbackFailed;
 }
-struct OwnerWork : QObject {
-    explicit OwnerWork(std::function<bool()> cancelled) : cancelled(std::move(cancelled)) {}
-    std::function<bool()> cancelled;
-    std::optional<Task> operation;
-    std::function<void(const pr::Result<void>&)> deliver;
+struct OwnerWork : OwnerPortWork {
+    using OwnerPortWork::OwnerPortWork;
     std::future<pr::Result<QString>> worker;
-
-    void checkAdmission() const
-    {
-        if (cancelled())
-            throw PortFailure{pr::makeError(pr::ErrorCode::OperationCancelled, "Agent Run cancelled")};
-        if (operation)
-            throw PortFailure{pr::makeError(pr::ErrorCode::ConfigConflict, "Previous Agent service call still active")};
-    }
-
-    // Called only by Wuwe workers. The owner returns as soon as a service admits a
-    // request; a separate future represents its actual completion, including callbacks.
-    template<typename F> auto onOwner(F fn)
-    {
-        std::packaged_task<std::invoke_result_t<F>()> call(std::move(fn));
-        auto result = call.get_future();
-        if (!QMetaObject::invokeMethod(this, [&call] { call(); }, Qt::BlockingQueuedConnection))
-            throw PortFailure{pr::makeError(pr::ErrorCode::SchedulerClosed, "Cannot reach Agent owner")};
-        return result.get();
-    }
-
-    template<typename Submit, typename F> auto invoke(Submit submit, F collect, std::function<void()> settled = {})
-    {
-        using Value = std::invoke_result_t<F>;
-        auto promise = std::make_shared<std::promise<Value>>();
-        auto receipt = promise->get_future();
-        deliver = [promise, collect = std::move(collect), settled = std::move(settled)](const pr::Result<void>& result) {
-            try {
-                if (settled) settled();
-                if (!result.hasValue()) throw PortFailure{result.error()};
-                promise->set_value(collect());
-            } catch (...) {
-                promise->set_exception(std::current_exception());
-            }
-        };
-        // Allocate the completion bridge before giving a provider a callback
-        // into this object. Every admitted call now has a tracked drain path.
-        operation.emplace(submit());
-        settlePort();
-        return receipt;
-    }
-
-    void settlePort()
-    {
-        if (!operation) return;
-        const auto settled = operation->tryResult();
-        if (!settled) return;
-        operation.reset();
-        auto notify = std::move(deliver);
-        notify(*settled);
-    }
 
     template<class Port, class Identity, class Reply, class Validate>
     std::string completeModel(const char* prompt, const pr::ServiceRef<Port>& gateway, const Identity& identity,
