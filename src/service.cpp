@@ -5,6 +5,7 @@
 #include "user_question_service.hpp"
 #include "orchestration.hpp"
 #include "workflow_ports.hpp"
+#include "workflow_template_service.hpp"
 #include <loom_ai/agent_context.hpp>
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/planning.hpp>
@@ -433,5 +434,7 @@ plugin_runtime::Task<void> activateAgent(plugin_runtime::Context context)
     const auto reviews = context.inject(planReviewRuntime());
     if (!reviews.hasValue()) return failedTask(reviews.error());
     const auto questions = context.inject(userQuestionRuntime(), context.config());
-    return questions.hasValue() ? completedTask() : failedTask(questions.error());
+    if (!questions.hasValue()) return failedTask(questions.error());
+    const auto templates = context.inject(workflowTemplateRuntime(), context.config());
+    return templates.hasValue() ? completedTask() : failedTask(templates.error());
 }

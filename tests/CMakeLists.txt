@@ -59,3 +59,10 @@ add_test(NAME loom_ai.user_question_retirement COMMAND loom_ai_user_question_tes
 add_test(NAME loom_ai.user_question_interrupted_dispatch COMMAND loom_ai_user_question_tests interrupted-dispatch)
 set_tests_properties(loom_ai.user_question loom_ai.user_question_recovery loom_ai.user_question_retirement
     loom_ai.user_question_interrupted_dispatch PROPERTIES TIMEOUT 45)
+
+add_executable(loom_ai_workflow_template_tests workflow_template_tests.cpp)
+target_link_libraries(loom_ai_workflow_template_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+foreach(mode IN ITEMS protocol failure-cancel retirement interrupted-dispatch cross-history)
+    add_test(NAME loom_ai.workflow_template_${mode} COMMAND loom_ai_workflow_template_tests ${mode})
+    set_tests_properties(loom_ai.workflow_template_${mode} PROPERTIES TIMEOUT 45)
+endforeach()
