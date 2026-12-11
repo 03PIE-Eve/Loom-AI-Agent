@@ -93,6 +93,21 @@ struct OwnerWork : OwnerPortWork {
     using OwnerPortWork::OwnerPortWork;
     std::future<pr::Result<QString>> worker;
 
+    template<class Port, class Input, class Output>
+    Output callGateway(const pr::ServiceRef<Port>& gateway, Input input, const pr::CancellationToken& token,
+                       Task (Port::*method)(Input, pr::CancellationToken, std::shared_ptr<Output>))
+    {
+        return onOwner([this, &gateway, input = std::move(input), token, method]() mutable {
+            checkAdmission();
+            auto output = std::make_shared<Output>();
+            return invoke([&] {
+                return gateway.invoke([input = std::move(input), token, output, method](Port& port) mutable {
+                    return (port.*method)(std::move(input), token, output);
+                });
+            }, [output] { return *output; });
+        }).get();
+    }
+
     template<class Port, class Identity, class Reply, class Validate>
     std::string completeModel(const char* prompt, const pr::ServiceRef<Port>& gateway, const Identity& identity,
                               const pr::CancellationToken& token, Reply& reply, Validate validate)
@@ -809,29 +824,14 @@ struct GoalControlOrchestration::State final : OwnerWork {
     pr::CancellationToken token;
     GoalControlRoundResult reply;
 
-    template<class Output, class Input>
-    Output callOwner(const pr::ServiceRef<GoalControlModelPort>& gateway, Input input,
-                     Task (GoalControlModelPort::*method)(Input, pr::CancellationToken, std::shared_ptr<Output>))
-    {
-        return onOwner([this, &gateway, input = std::move(input), method]() mutable {
-            checkAdmission();
-            auto output = std::make_shared<Output>();
-            return invoke([&] {
-                return gateway.invoke([input = std::move(input), token = token, output, method](GoalControlModelPort& port) mutable {
-                    return (port.*method)(std::move(input), token, output);
-                });
-            }, [output] { return *output; });
-        }).get();
-    }
-
     std::string complete(const pr::ServiceRef<GoalControlModelPort>& gateway)
     {
         reply = engine::runGoalControl(scope, {
             [this, &gateway](GoalControlStep step) {
-                return callOwner(gateway, std::move(step), &GoalControlModelPort::generate);
+                return callGateway(gateway, std::move(step), token, &GoalControlModelPort::generate);
             },
             [this, &gateway](GoalControlCall call) {
-                return callOwner(gateway, std::move(call), &GoalControlModelPort::invokeTool);
+                return callGateway(gateway, std::move(call), token, &GoalControlModelPort::invokeTool);
             },
             cancelled
         });
@@ -857,6 +857,52 @@ std::optional<pr::Result<GoalControlRoundResult>> GoalControlOrchestration::poll
     if (!result) return {};
     if (!result->hasValue()) return pr::Result<GoalControlRoundResult>::failure(result->error());
     return pr::Result<GoalControlRoundResult>::success(std::move(state_->reply));
+}
+
+struct GoalWorkspaceSearchOrchestration::State final : OwnerWork {
+    State(GoalWorkspaceSearchRequest request, pr::CancellationToken token, std::function<bool()> cancelled)
+        : OwnerWork(std::move(cancelled)), request(std::move(request)), token(std::move(token)) {}
+
+    GoalWorkspaceSearchRequest request;
+    pr::CancellationToken token;
+    GoalWorkspaceSearchRoundResult reply;
+
+    std::string complete(const pr::ServiceRef<GoalWorkspaceSearchModelPort>& gateway)
+    {
+        reply = engine::runGoalWorkspaceSearch(std::move(request), {
+            [this, &gateway](GoalWorkspaceSearchStep step) {
+                return callGateway(gateway, std::move(step), token, &GoalWorkspaceSearchModelPort::generate);
+            },
+            [this, &gateway](GoalControlCall call) {
+                return callGateway(gateway, std::move(call), token, &GoalWorkspaceSearchModelPort::invokeTool);
+            },
+            [this, &gateway](GoalWorkspaceSearchInvocation invocation) {
+                return callGateway(gateway, std::move(invocation), token, &GoalWorkspaceSearchModelPort::search);
+            },
+            cancelled
+        });
+        return reply.goal.reply.report.toStdString();
+    }
+};
+
+GoalWorkspaceSearchOrchestration::GoalWorkspaceSearchOrchestration(GoalWorkspaceSearchRequest request,
+        pr::CancellationToken cancel, std::function<bool()> cancelled)
+    : state_(std::make_unique<State>(std::move(request), std::move(cancel), std::move(cancelled))) {}
+
+GoalWorkspaceSearchOrchestration::~GoalWorkspaceSearchOrchestration() = default;
+
+void GoalWorkspaceSearchOrchestration::start(pr::ServiceRef<GoalWorkspaceSearchModelPort> gateway)
+{
+    auto* state = state_.get();
+    state->launch([state, gateway = std::move(gateway)] { return state->complete(gateway); });
+}
+
+std::optional<pr::Result<GoalWorkspaceSearchRoundResult>> GoalWorkspaceSearchOrchestration::poll()
+{
+    const auto result = state_->pollResult();
+    if (!result) return {};
+    if (!result->hasValue()) return pr::Result<GoalWorkspaceSearchRoundResult>::failure(result->error());
+    return pr::Result<GoalWorkspaceSearchRoundResult>::success(std::move(state_->reply));
 }
 
 namespace {

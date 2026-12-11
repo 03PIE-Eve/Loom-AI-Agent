@@ -26,6 +26,8 @@ The LLM plugin admits one round and supplies the goal and approved reports throu
 
 The optional goal control service uses Contracts 1.31 to run the current goal tools through Wuwe. An owner that provides the compatible gateway can read the current goal and accept a pause proposal for settlement with the final report. The existing text goal service remains available to older gateways.
 
+With the Contracts 1.32 goal workspace search gateway, Wuwe can request one literal search in an authorized goal round. The gateway brokers the Harness approval and Files search. Agent returns the original report, search receipt, and any accepted pause proposal for the session owner to settle.
+
 ## Conversation reminder proposals
 
 The optional reminder proposal service runs one Wuwe decision with an empty tool catalog. It forwards only an admitted request ID to the LLM gateway, checks the typed decision and returns it to the session owner. The session owner presents the proposed operation for confirmation. Harness owns reminder edits and delivery. Cancelling the request or retiring the model gateway drains the admitted model call before releasing the proposal service.

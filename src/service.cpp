@@ -435,6 +435,8 @@ plugin_runtime::Task<void> activateAgent(plugin_runtime::Context context)
     if (!goals.hasValue()) return failedTask(goals.error());
     const auto goalControl = context.inject(goalControlRuntime());
     if (!goalControl.hasValue()) return failedTask(goalControl.error());
+    const auto goalSearch = context.inject(goalWorkspaceSearchRuntime());
+    if (!goalSearch.hasValue()) return failedTask(goalSearch.error());
     const auto reminders = context.inject(reminderProposalRuntime());
     if (!reminders.hasValue()) return failedTask(reminders.error());
     const auto reviews = context.inject(planReviewRuntime());

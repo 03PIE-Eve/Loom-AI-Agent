@@ -4,3 +4,4 @@
 
 plugin_runtime::Runtime goalRoundRuntime();
 plugin_runtime::Runtime goalControlRuntime();
+plugin_runtime::Runtime goalWorkspaceSearchRuntime();
