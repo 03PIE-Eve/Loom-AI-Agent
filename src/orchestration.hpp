@@ -11,6 +11,7 @@
 #include <loom_ai/skill_routing.hpp>
 #include <loom_ai/workspace_query_tool.hpp>
 #include <loom_ai/workspace_read_tool.hpp>
+#include <loom_ai/workspace_search_skill.hpp>
 #include "skills_catalog.hpp"
 #include <QMap>
 #include <optional>
@@ -38,6 +39,9 @@ struct WorkspaceSearchPorts {
     std::optional<BoundPort<loom_ai::ports::WorkspaceReadToolPort>> read;
 };
 
+std::optional<loom_ai::ports::ToolDescription> literalWorkspaceSearchTool(
+    const BoundPort<loom_ai::ports::WorkspaceSearchToolPort>&);
+
 // Owned on the Qt service thread until poll() reports the joined worker result.
 class Orchestration {
 public:
@@ -49,6 +53,9 @@ public:
     ~Orchestration();
     void start();
     void startWorkspaceSearch(WorkspaceSearchPorts);
+    void startWorkspaceSearchSkill(plugin_runtime::ServiceRef<loom_ai::ports::WorkspaceSearchSkillModelPort> gateway,
+                                   QString presetId, BoundPort<loom_ai::ports::WorkspaceSearchToolPort> literal,
+                                   loom_ai::ports::ToolDescription descriptor);
     void startWorkflow(const WorkflowPorts&, const QString& directory);
     void startDelegatedReview(plugin_runtime::ServiceRef<loom_ai::ports::DelegatedReviewPort> gateway, QString directory);
     void startSkill(plugin_runtime::ServiceRef<loom_ai::ports::SkillModelPort> gateway, QString token,

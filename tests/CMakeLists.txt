@@ -52,6 +52,13 @@ foreach(mode IN ITEMS protocol rejections gateway-retirement agent-retirement)
     set_tests_properties(loom_ai.goal_workspace_search_${mode} PROPERTIES TIMEOUT 35)
 endforeach()
 
+add_executable(loom_ai_workspace_search_skill_tests workspace_search_skill_tests.cpp)
+target_link_libraries(loom_ai_workspace_search_skill_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+foreach(mode IN ITEMS activation dependency retirement)
+    add_test(NAME loom_ai.workspace_search_skill_${mode} COMMAND loom_ai_workspace_search_skill_tests ${mode})
+    set_tests_properties(loom_ai.workspace_search_skill_${mode} PROPERTIES TIMEOUT 35)
+endforeach()
+
 add_executable(loom_ai_workspace_search_tests workspace_search_tests.cpp)
 target_link_libraries(loom_ai_workspace_search_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
 add_test(NAME loom_ai.agent_workspace_search COMMAND loom_ai_workspace_search_tests)

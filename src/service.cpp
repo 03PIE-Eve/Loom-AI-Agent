@@ -51,6 +51,12 @@ struct SelectedPreset {
     std::function<void(Orchestration&)> launch;
 };
 
+struct WorkspaceSearchSkillSelection {
+    AgentPreset preset;
+    BoundPort<WorkspaceSearchToolPort> literal;
+    ToolDescription descriptor;
+};
+
 class Agent final : public AgentPort, public AgentPresetPort, public AgentPresetPoliciesPort {
 public:
     Agent(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness, QString directory,
@@ -68,6 +74,7 @@ public:
                 qWarning() << "Loom AI Agent Skills: projection has an invalid identity or instructions";
                 continue;
             }
+            if (isWorkspaceSearchSkillPreset(id)) continue;
             skills_.insert(id, {QString::fromStdString(p.title) + " (" + version + ")", std::move(entry.activate)});
         }
         timer_.setInterval(15);
@@ -80,6 +87,7 @@ public:
     void bindReview(std::optional<BoundPort<DelegatedReviewPort>> value) { review_ = std::move(value); }
     void bindSkills(std::optional<BoundPort<SkillModelPort>> value) { skillModel_ = std::move(value); }
     void bindSkillRouting(std::optional<BoundPort<SkillRoutingPort>> value) { routing_ = std::move(value); }
+    void bindWorkspaceSearchSkill(std::optional<BoundPort<WorkspaceSearchSkillModelPort>> value) { workspaceSearchSkill_ = std::move(value); }
     void bindWorkspaceSearch(std::optional<BoundPort<WorkspaceSearchToolPort>> value) { workspace_.literal = std::move(value); }
     void bindWorkspaceQuery(std::optional<BoundPort<WorkspaceQueryToolPort>> value) { workspace_.query = std::move(value); }
     void bindWorkspaceRead(std::optional<BoundPort<WorkspaceReadToolPort>> value) { workspace_.read = std::move(value); }
@@ -106,6 +114,7 @@ public:
             result.append({QString::fromLatin1(workspaceSearchPreset), QStringLiteral("查找工作区内容")});
         if (available(skillModel_))
             for (auto it = skills_.cbegin(); it != skills_.cend(); ++it) result.append({it.key(), it.value().label});
+        if (const auto skill = workspaceSearchSkill()) result.append(skill->preset);
         return result;
     }
     QVector<AgentPresetPolicy> policies() const override
@@ -191,6 +200,24 @@ private:
     using Active = std::shared_ptr<Run>;
     static pr::ErrorInfo cancelled() { return makeError(ErrorCode::OperationCancelled, "Agent Run cancelled"); }
 
+    std::optional<WorkspaceSearchSkillSelection> workspaceSearchSkill() const
+    {
+        if (!available(workspaceSearchSkill_) || !available(workspace_.literal)) return {};
+        const auto literal = *workspace_.literal;
+        const auto descriptor = literalWorkspaceSearchTool(literal);
+        if (!descriptor) return {};
+        try {
+            const auto projection = loom_ai::skills::activateWorkspaceSearchSkill(*descriptor);
+            const auto version = QString::fromStdString(projection.version);
+            const auto id = skillPresetId(QString::fromStdString(projection.id), version, QString::fromStdString(projection.activationHex),
+                                         QString::fromStdString(projection.instructions));
+            if (!isWorkspaceSearchSkillPreset(id) || !available(workspaceSearchSkill_) || literal.lifetime.isCancellationRequested()) return {};
+            return WorkspaceSearchSkillSelection{{id, QString::fromStdString(projection.title) + " (" + version + ")"}, literal, *descriptor};
+        } catch (const std::exception&) {
+            return {};
+        }
+    }
+
     pr::Result<SelectedPreset> select(const QString& id) const
     {
         using Result = pr::Result<SelectedPreset>;
@@ -230,6 +257,18 @@ private:
             preset.strictText = true;
             preset.context = context_;
             preset.launch = [ports = workspace_](Orchestration& worker) { worker.startWorkspaceSearch(ports); };
+        } else if (isWorkspaceSearchSkillPreset(id)) {
+            const auto skill = workspaceSearchSkill();
+            if (!skill) return missing();
+            if (skill->preset.id != id)
+                return Result::failure(makeError(ErrorCode::ConfigConflict, "Selected Skill revision is unavailable"));
+            preset.strictText = true;
+            preset.lifetime = workspaceSearchSkill_->lifetime;
+            preset.context = context_;
+            preset.launch = [gateway = workspaceSearchSkill_->service, id, literal = skill->literal,
+                             descriptor = skill->descriptor](Orchestration& worker) {
+                worker.startWorkspaceSearchSkill(gateway, id, literal, descriptor);
+            };
         } else if (isSkillPreset(id)) {
             if (!available(skillModel_)) return missing();
             auto skill = skills_.constFind(id);
@@ -321,6 +360,7 @@ private:
     std::optional<BoundPort<DelegatedReviewPort>> review_;
     std::optional<BoundPort<SkillModelPort>> skillModel_;
     std::optional<BoundPort<SkillRoutingPort>> routing_;
+    std::optional<BoundPort<WorkspaceSearchSkillModelPort>> workspaceSearchSkill_;
     WorkspaceSearchPorts workspace_;
     FrozenSkills skills_;
     bool canRouteSkills() const { return available(routing_) && available(skillModel_) && !skills_.isEmpty(); }
@@ -399,6 +439,8 @@ Task publishAgent(pr::Context context)
     if (!routing.hasValue()) return pr::failedTask(routing.error());
     auto search = context.inject(optionalPreset(agent, workspaceSearchToolKey, &Agent::bindWorkspaceSearch));
     if (!search.hasValue()) return pr::failedTask(search.error());
+    auto searchSkill = context.inject(optionalPreset(agent, workspaceSearchSkillModelKey, &Agent::bindWorkspaceSearchSkill));
+    if (!searchSkill.hasValue()) return pr::failedTask(searchSkill.error());
     auto query = context.inject(optionalPreset(agent, workspaceQueryToolKey, &Agent::bindWorkspaceQuery));
     if (!query.hasValue()) return pr::failedTask(query.error());
     auto read = context.inject(optionalPreset(agent, workspaceReadToolKey, &Agent::bindWorkspaceRead));
