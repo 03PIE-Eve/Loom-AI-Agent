@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LoomAiAgent VERSION 0.13.0 LANGUAGES C CXX)
+project(LoomAiAgent VERSION 0.14.0 LANGUAGES C CXX)
 if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
@@ -14,7 +14,7 @@ target_compile_options(loom_ai_agent_engine PRIVATE /bigobj /Zc:__cplusplus)
 set_source_files_properties(src/user_question_engine.cpp PROPERTIES COMPILE_DEFINITIONS WUWE_HAS_SQLITE=1)
 target_link_libraries(loom_ai_agent_engine PRIVATE loom_wuwe_runner loom_ai_agent_sqlite LoomAi::Contracts)
 add_library(loom_ai_agent_service STATIC src/service.cpp src/orchestration.cpp src/goal_service.cpp src/reminder_service.cpp src/workflow_ports.cpp
-    src/plan_review_service.cpp src/user_question_service.cpp src/workflow_template_service.cpp)
+    src/plan_review_service.cpp src/user_question_service.cpp src/workflow_template_service.cpp src/delegated_review_receipt.cpp)
 target_link_libraries(loom_ai_agent_service PUBLIC LoomAi::Contracts PRIVATE loom_ai_agent_engine)
 target_include_directories(loom_ai_agent_service PUBLIC src)
 plugin_runtime_add_qt_plugin(loom_ai_agent SOURCE src/plugin.cpp MODULE_ID org.loom.ai.agent

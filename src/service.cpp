@@ -214,7 +214,9 @@ private:
             if (!available(review_)) return missing();
             preset.strictText = true;
             preset.lifetime = review_->lifetime;
-            preset.launch = [port = review_->service](Orchestration& worker) { worker.startDelegatedReview(port); };
+            preset.launch = [port = review_->service, directory = workflowDirectory_](Orchestration& worker) {
+                worker.startDelegatedReview(port, directory);
+            };
         } else if (id == "skill-routing") {
             if (!canRouteSkills()) return missing();
             preset.strictText = true;

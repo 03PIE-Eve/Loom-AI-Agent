@@ -1,5 +1,6 @@
 #include "orchestration.hpp"
 #include "delegated_review.hpp"
+#include "delegated_review_receipt.hpp"
 #include "owner_port_work.hpp"
 #include "wuwe_engine.hpp"
 #include "workflow_ports.hpp"
@@ -15,6 +16,7 @@
 namespace pr = plugin_runtime;
 namespace engine = loom_ai::engine;
 namespace wf = loom_ai::workflow;
+namespace dg = loom_ai::delegation;
 using namespace loom_ai::ports;
 
 namespace {
@@ -75,6 +77,17 @@ pr::ErrorCode codeFor(wf::Code code)
     }
     return pr::ErrorCode::CallbackFailed;
 }
+pr::ErrorCode codeFor(dg::ReceiptErrorCode code)
+{
+    switch (code) {
+    case dg::ReceiptErrorCode::Invalid: return pr::ErrorCode::InvalidArgument;
+    case dg::ReceiptErrorCode::Busy:
+    case dg::ReceiptErrorCode::Duplicate: return pr::ErrorCode::ConfigConflict;
+    case dg::ReceiptErrorCode::Storage: return pr::ErrorCode::ConfigIo;
+    }
+    return pr::ErrorCode::CallbackFailed;
+}
+
 struct OwnerWork : OwnerPortWork {
     using OwnerPortWork::OwnerPortWork;
     std::future<pr::Result<QString>> worker;
@@ -122,6 +135,8 @@ struct OwnerWork : OwnerPortWork {
             } catch (const engine::Error& error) {
                 return Result::failure(pr::makeError(codeFor(error.code), error.what()));
             } catch (const wf::Error& error) {
+                return Result::failure(pr::makeError(codeFor(error.code), error.what()));
+            } catch (const dg::ReceiptError& error) {
                 return Result::failure(pr::makeError(codeFor(error.code), error.what()));
             } catch (const std::exception& error) {
                 return Result::failure(pr::makeError(pr::ErrorCode::CallbackFailed, error.what()));
@@ -518,29 +533,59 @@ struct Orchestration::State final : OwnerWork {
         return wf::run(scope, hooks);
     }
 
-    std::string runDelegatedReview(const pr::ServiceRef<DelegatedReviewPort>& gateway)
+    std::string runDelegatedReview(const pr::ServiceRef<DelegatedReviewPort>& gateway, const QString& directory)
     {
-        namespace dg = loom_ai::delegation;
-        dg::Hooks hooks;
-        hooks.cancelled = cancelled;
-        hooks.update = [&](dg::Event event, const std::string& id) {
+        if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Delegated review cancelled");
+        const auto child = delegatedReviewChildId(input.runId);
+        const auto childId = child.toStdString();
+        dg::ReviewReceipt receipt(directory, input.runId, child);
+        bool childStarted = false;
+        bool childCompleted = false;
+        const auto publish = [&](dg::Event event) {
             onOwner([&] {
                 if (!update || cancelled()) return;
-                const auto child = QString::fromStdString(id);
                 if (event == dg::Event::Started) update({"delegation.started", "delegation_started", child});
                 else update({"delegation.completed", "delegation_completed", child});
             });
         };
+        dg::Hooks hooks;
+        hooks.cancelled = cancelled;
+        hooks.update = [&](dg::Event event, const std::string& id) {
+            if (id != childId) throw engine::Error(engine::Code::Protocol, "Unexpected delegated child identity");
+            if (event == dg::Event::Started) {
+                receipt.markStarted();
+                publish(event);
+                childStarted = true;
+            } else childCompleted = true;
+        };
         hooks.review = [&](const std::string& id) {
+            if (!childStarted || id != childId)
+                throw engine::Error(engine::Code::Protocol, "Delegated review has no matching started child");
             return onOwner([&] {
                 return textOnly([&](const auto& out) {
-                    return gateway.invoke([this, child = QString::fromStdString(id), out](DelegatedReviewPort& p) {
+                    return gateway.invoke([this, child, out](DelegatedReviewPort& p) {
                         return p.review(input.runId, child, input.cancel, stream(), out);
                     });
                 });
             }).get();
         };
-        return dg::run(input.runId.toStdString(), delegatedReviewChildId(input.runId).toStdString(), hooks);
+
+        std::string answer;
+        try {
+            answer = dg::run(input.runId.toStdString(), childId, hooks);
+            if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Delegated review cancelled");
+            if (!childCompleted) throw engine::Error(engine::Code::Protocol, "Wuwe did not complete the delegated child");
+        } catch (const PortFailure& error) {
+            receipt.settle(cancelled() || error.error.code == pr::ErrorCode::OperationCancelled
+                ? dg::ReceiptStatus::Cancelled : dg::ReceiptStatus::Failed);
+            throw;
+        } catch (...) {
+            receipt.settle(cancelled() ? dg::ReceiptStatus::Cancelled : dg::ReceiptStatus::Failed);
+            throw;
+        }
+        receipt.settle(dg::ReceiptStatus::Completed);
+        publish(dg::Event::Completed);
+        return answer;
     }
 
     template<class Submit> std::future<std::string> textOnly(Submit submit)
@@ -663,10 +708,12 @@ void Orchestration::startWorkflow(const WorkflowPorts& ports, const QString& dir
     state->launch([state, ports, directory] { return state->runWorkflow(ports, directory); });
 }
 
-void Orchestration::startDelegatedReview(pr::ServiceRef<DelegatedReviewPort> gateway)
+void Orchestration::startDelegatedReview(pr::ServiceRef<DelegatedReviewPort> gateway, QString directory)
 {
     auto* state = state_.get();
-    state->launch([state, gateway = std::move(gateway)] { return state->runDelegatedReview(gateway); });
+    state->launch([state, gateway = std::move(gateway), directory = std::move(directory)] {
+        return state->runDelegatedReview(gateway, directory);
+    });
 }
 
 void Orchestration::startSkill(pr::ServiceRef<SkillModelPort> gateway, QString token,
