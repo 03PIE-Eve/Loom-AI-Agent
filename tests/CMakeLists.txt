@@ -45,3 +45,8 @@ add_executable(loom_ai_reminder_proposal_tests reminder_proposal_tests.cpp)
 target_link_libraries(loom_ai_reminder_proposal_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
 add_test(NAME loom_ai.reminder_proposal COMMAND loom_ai_reminder_proposal_tests)
 set_tests_properties(loom_ai.reminder_proposal PROPERTIES TIMEOUT 30)
+
+add_executable(loom_ai_plan_review_tests plan_review_tests.cpp)
+target_link_libraries(loom_ai_plan_review_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+add_test(NAME loom_ai.plan_review COMMAND loom_ai_plan_review_tests)
+set_tests_properties(loom_ai.plan_review PROPERTIES TIMEOUT 30)
