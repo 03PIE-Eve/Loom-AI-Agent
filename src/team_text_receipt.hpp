@@ -1,8 +1,6 @@
 #pragma once
 
-#include "delegated_review_receipt.hpp"
-#include <loom_ai/team_text.hpp>
-#include <array>
+#include "team_text_board.hpp"
 #include <memory>
 #include <optional>
 
@@ -10,18 +8,17 @@ namespace loom_ai::delegation {
 
 class TeamTextReceipt final {
 public:
-    TeamTextReceipt(const QString& workflowDirectory, const ports::TeamTextIdentity&);
+    TeamTextReceipt(const QString& workflowDirectory, const ports::TeamTextIdentity&, const team_text::Assignments&);
     ~TeamTextReceipt();
     TeamTextReceipt(const TeamTextReceipt&) = delete;
     TeamTextReceipt& operator=(const TeamTextReceipt&) = delete;
 
-    void markStarted(ports::TeamTextRole);
-    void settle(ports::TeamTextRole, ReceiptStatus);
+    void markStarted(const team_text::Assignment&);
+    void settle(const team_text::Assignment&, const ports::TeamTextRoleResult&);
 
     // In role order, after repairing unsettled slots for the exact owner.
     // A live lease is Busy. A different admitted identity is Duplicate.
-    static std::optional<std::array<ReceiptStatus, 2>> inspect(const QString& workflowDirectory,
-                                                               const ports::TeamTextIdentity&);
+    static std::optional<team_text::BoardSnapshot> inspect(const QString& workflowDirectory, const ports::TeamTextIdentity&);
 
 private:
     struct State;

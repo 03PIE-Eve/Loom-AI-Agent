@@ -9,11 +9,13 @@
 #include <loom_ai/team_text.hpp>
 #include <QHash>
 #include <QTimer>
+#include <QUuid>
 #include <chrono>
 
 namespace {
 namespace pr = plugin_runtime;
 namespace dg = loom_ai::delegation;
+namespace team_text = loom_ai::team_text;
 using namespace loom_ai::ports;
 using pr::ErrorCode;
 using pr::makeError;
@@ -64,16 +66,6 @@ ErrorCode receiptError(dg::ReceiptErrorCode code)
     case dg::ReceiptErrorCode::Storage: return ErrorCode::ConfigIo;
     }
     return ErrorCode::CallbackFailed;
-}
-
-dg::ReceiptStatus receiptStatus(TeamTextRoleStatus status)
-{
-    switch (status) {
-    case TeamTextRoleStatus::Completed: return dg::ReceiptStatus::Completed;
-    case TeamTextRoleStatus::Failed: return dg::ReceiptStatus::Failed;
-    case TeamTextRoleStatus::Cancelled: return dg::ReceiptStatus::Cancelled;
-    }
-    throw loom_ai::engine::Error(loom_ai::engine::Code::Protocol, "Unknown team role outcome");
 }
 
 TeamTextModelRequest roleRequest(const TeamTextIdentity& identity, TeamTextRole role, QString instructions = {})
@@ -141,21 +133,25 @@ public:
 
     Task task() const { return done_.task(); }
 
-    void launch(pr::ServiceRef<TeamTextModelPort> gateway, QString directory)
+    void launch(pr::ServiceRef<TeamTextModelPort> gateway, QString directory, QString generation)
     {
         using Result = pr::Result<TeamTextResult>;
-        worker_ = std::async(std::launch::async, [this, gateway = std::move(gateway), directory = std::move(directory)] {
+        worker_ = std::async(std::launch::async, [this, gateway = std::move(gateway), directory = std::move(directory),
+                                                generation = std::move(generation)] {
             try {
                 if (stopped_()) return Result::failure(cancelledError());
-                dg::TeamTextReceipt receipt(directory, identity_);
-                loom_ai::team_text::Hooks hooks;
+                const auto assignments = team_text::makeAssignments(identity_, generation);
+                dg::TeamTextReceipt receipt(directory, identity_, assignments);
+                team_text::Hooks hooks;
                 hooks.cancelled = stopped_;
-                hooks.started = [&](const TeamTextChild& child) { receipt.markStarted(child.role); };
+                hooks.started = [&](const team_text::Assignment& assignment) { receipt.markStarted(assignment); };
                 hooks.generate = [&](const TeamTextChild& child) {
                     return (child.role == TeamTextRole::Reviewer ? reviewer_ : summarizer_).run(gateway);
                 };
-                hooks.finished = [&](const TeamTextRoleResult& result) { receipt.settle(result.child.role, receiptStatus(result.status)); };
-                return Result::success(loom_ai::team_text::run(identity_, hooks));
+                hooks.finished = [&](const team_text::Assignment& assignment, const TeamTextRoleResult& result) {
+                    receipt.settle(assignment, result);
+                };
+                return Result::success(team_text::run(identity_, assignments, hooks));
             } catch (const dg::ReceiptError& error) {
                 return Result::failure(makeError(receiptError(error.code), error.what()));
             } catch (const loom_ai::engine::Error& error) {
@@ -229,7 +225,7 @@ public:
         active_.insert(key, work);
         if (!timer_.isActive()) timer_.start();
         try {
-            work->launch(gateway_, directory_);
+            work->launch(gateway_, directory_, generation_);
         } catch (...) {
             finish(key, work, pr::Result<TeamTextResult>::failure(
                 makeError(ErrorCode::CallbackFailed, "Cannot start Agent team")));
@@ -274,6 +270,7 @@ private:
     pr::ServiceRef<TeamTextModelPort> gateway_;
     QString directory_;
     SummarySkill skill_;
+    const QString generation_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
     pr::CancellationToken lifetime_;
     pr::CancellationSource retirement_;
     QHash<QString, std::shared_ptr<TeamWork>> active_;
