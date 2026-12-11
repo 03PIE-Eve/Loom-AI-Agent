@@ -1,6 +1,11 @@
 #include "skills_catalog.hpp"
+#include <loom_ai/workspace_search_skill.hpp>
+#include <loom_ai/workspace_search_tool.hpp>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <wuwe/agent/skills/directory_skill_loader.hpp>
 #include <wuwe/agent/skills/llm_adapter.hpp>
+#include <wuwe/agent/tools/tool_contract.hpp>
 #include <wuwe/common/sha256.hpp>
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -9,11 +14,14 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <utility>
 
 namespace loom_ai::skills {
 namespace {
 namespace ws = wuwe::agent::skills;
+namespace wt = wuwe::agent::tools;
 namespace fs = std::filesystem;
 constexpr std::size_t textBudget = 24 * 1024;
 constexpr std::size_t manifestBudget = 16 * 1024;
@@ -108,6 +116,7 @@ void allowTextPackage(const ws::skill_manifest& manifest)
 {
     const auto& d = manifest.descriptor;
     if (d.id == "loom.summary") throw Rejected("The built-in summary identity is reserved");
+    if (d.id == ports::workspaceSearchSkillId) throw Rejected("The built-in workspace search skill identity is reserved");
     if (!manifest.tools.empty() || !manifest.capabilities.empty() || !manifest.knowledge.empty() ||
         !d.input_schema.empty() || !d.output_schema.empty() ||
         !std::all_of(d.input_modes.begin(), d.input_modes.end(), textMode) ||
@@ -162,31 +171,80 @@ ws::skill_package_ptr loadLocal(const fs::path& directory, const ws::directory_s
     return loaded.package;
 }
 
-ws::skill_package_ptr builtIn()
+ws::skill_package_ptr embeddedSkill(ws::skill_descriptor skill, const std::string& body,
+                                    std::vector<ws::skill_tool_requirement> tools = {})
 {
-    const std::string body = "请将用户本轮提供的文字整理为结构化摘要。先写一句概述，再列出关键事实、行动项和待确认的问题。保留原文的不确定性。";
     const auto sha = wuwe::common::sha256_hex(body);
     ws::skill_manifest manifest;
-    manifest.descriptor = {.id = "loom.summary", .name = "结构化摘要", .description = "整理用户本轮文字",
-        .version = ws::semantic_version::parse("1.0.0")};
+    manifest.descriptor = std::move(skill);
+    manifest.tools = std::move(tools);
     manifest.instruction_resources = {"main"};
     ws::skill_resource_descriptor descriptor{.id = "main", .path = "SKILL.md",
         .kind = ws::skill_resource_kind::instructions, .media_type = "text/markdown", .size = body.size(), .sha256 = sha};
     manifest.resources = {descriptor};
-    return std::make_shared<const ws::skill_package>(std::move(manifest), ws::skill_provenance{},
+    const ws::skill_provenance embedded{.trust = wuwe::agent::core::content_trust_level::application_trusted};
+    return std::make_shared<const ws::skill_package>(std::move(manifest), embedded,
         std::map<std::string, ws::skill_resource>{{"main", {descriptor, body, sha}}});
 }
 
-Projection project(const ws::skill_registry_snapshot& registry, const ws::skill_descriptor& d)
+ws::skill_package_ptr builtIn()
+{
+    return embeddedSkill({.id = "loom.summary", .name = "结构化摘要", .description = "整理用户本轮文字",
+        .version = ws::semantic_version::parse("1.0.0")},
+        "请将用户本轮提供的文字整理为结构化摘要。先写一句概述，再列出关键事实、行动项和待确认的问题。保留原文的不确定性。");
+}
+
+ws::skill_package_ptr workspaceSearchSkill()
+{
+    return embeddedSkill({.id = ports::workspaceSearchSkillId, .name = "工作区检索审阅", .description = "依据获准的工作区字面检索命中审阅文字",
+        .version = ws::semantic_version::parse("1.0.0")},
+        "使用 search_workspace_text 对用户本轮指定的内容发起一次单行字面检索，等待用户审批。"
+        "将获准的节录作为审阅依据，列出要点和待确认的问题，引用相关的相对文件路径和行号。查询未命中或结果截断时注明。",
+        {{.name = ports::workspaceSearchToolName}});
+}
+
+wt::tool_descriptor literalSearchDescriptor(const ports::ToolDescription& literal)
+{
+    const auto parameters = literal.function.value("parameters").toObject();
+    const auto properties = parameters.value("properties").toObject();
+    const auto query = properties.value("query").toObject();
+    const auto& generation = literal.generation;
+    const bool validGeneration = !generation.isEmpty() && generation.size() <= 256 && generation == generation.trimmed() &&
+        generation.isValidUtf16() && std::none_of(generation.cbegin(), generation.cend(), [](QChar ch) {
+            const auto category = ch.category();
+            return category == QChar::Other_Control || category == QChar::Separator_Line || category == QChar::Separator_Paragraph;
+        });
+    const bool querySchema = query.value("type") == "string" &&
+        (query.size() == 1 || (query.size() == 2 && query.value("description").isString()));
+    if (!validGeneration || literal.name != ports::workspaceSearchToolName || literal.function.value("name") != literal.name ||
+        parameters.size() != 4 || parameters.value("type") != "object" || parameters.value("additionalProperties") != false ||
+        parameters.value("required") != QJsonArray{"query"} || properties.size() != 1 || !querySchema)
+        throw Rejected("Workspace review requires the live literal search descriptor");
+    return wt::descriptor_from_llm_tool({literal.name.toUtf8().toStdString(),
+        literal.function.value("description").toString().toUtf8().toStdString(),
+        QJsonDocument(parameters).toJson(QJsonDocument::Compact).toStdString()});
+}
+
+Projection project(const ws::skill_registry_snapshot& registry, const ws::skill_descriptor& d,
+                   const std::optional<wt::tool_descriptor>& literal = {})
 {
     const auto roots = ws::skill_resolution_request{.roots = {{d.id, ws::version_requirement::exact(d.version)}},
         .limits = {.max_roots = 1, .max_skills = 33, .max_depth = 16, .max_dependencies_per_skill = 16, .max_candidate_attempts = 512}};
     auto resolved = ws::skill_resolver().resolve(registry, roots);
     if (!resolved) throw Rejected("Wuwe could not resolve Skill dependencies");
-    auto activated = ws::skill_activator().activate({.resolution = std::move(resolved),
-        .limits = {.max_packages = 33, .max_instruction_bytes = textBudget, .max_tools = 0, .max_capabilities = 0,
+    ws::skill_runtime_catalog catalog;
+    if (literal) catalog.tools.push_back(*literal);
+    const auto toolCount = catalog.tools.size();
+    auto activated = ws::skill_activator().activate({.resolution = std::move(resolved), .catalog = std::move(catalog),
+        .limits = {.max_packages = 33, .max_instruction_bytes = textBudget, .max_tools = toolCount, .max_capabilities = 0,
                    .max_knowledge_requirements = 0}});
     if (!activated || !activated.fingerprint.starts_with("sha256:")) throw Rejected("Wuwe Skill activation failed");
+    if (activated.exposed_tools.size() != toolCount) throw Rejected("Wuwe activated an unexpected Skill tool set");
+    if (literal) {
+        const auto& exposed = activated.exposed_tools.front();
+        if (exposed.name != literal->name || exposed.version != literal->version || exposed.input_schema != literal->input_schema)
+            throw Rejected("Wuwe did not activate the actual literal search tool");
+    }
     auto messages = ws::apply_skill_activation({}, activated, {.expose_activated_tools = false}).messages;
     std::string instructions;
     for (const auto& message : messages) {
@@ -243,5 +301,14 @@ Catalog loadCatalog(const fs::path& directory)
         } catch (const Rejected& e) { result.diagnostics.push_back(package->descriptor().id + ": " + e.what()); }
     }
     return result;
+}
+
+Projection activateWorkspaceSearchSkill(const ports::ToolDescription& literal)
+{
+    const auto tool = literalSearchDescriptor(literal);
+    static const auto package = workspaceSearchSkill();
+    ws::skill_registry registry;
+    if (!registry.register_package(package)) throw Rejected("Could not register the built-in workspace search skill");
+    return project(registry.snapshot(), package->descriptor(), tool);
 }
 }

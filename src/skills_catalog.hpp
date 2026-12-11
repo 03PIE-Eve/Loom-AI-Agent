@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+namespace loom_ai::ports { struct ToolDescription; }
+
 namespace loom_ai::skills {
 struct Projection {
     std::string id, version, title, activationHex, instructions;
@@ -17,4 +19,5 @@ struct Catalog {
     std::vector<std::string> diagnostics;
 };
 Catalog loadCatalog(const std::filesystem::path& directory);
+Projection activateWorkspaceSearchSkill(const ports::ToolDescription& literal);
 }

@@ -29,6 +29,16 @@ engine::Tool frameworkTool(const ToolDescription& tool)
             QJsonDocument(schema).toJson(QJsonDocument::Compact).toStdString()};
 }
 
+bool sameWorkspaceSearchTool(const ToolDescription& left, const ToolDescription& right)
+{
+    return left.name == right.name && left.generation == right.generation && left.function == right.function;
+}
+
+auto workspaceSearchSkillExpired()
+{
+    return pr::makeError(pr::ErrorCode::OperationCancelled, "Workspace search skill dependency changed");
+}
+
 bool oneQueryMember(const std::string& json)
 {
     // The parsed object must have one string member. Check the original text
@@ -171,6 +181,16 @@ struct OwnerWork : OwnerPortWork {
 };
 }
 
+std::optional<ToolDescription> literalWorkspaceSearchTool(const BoundPort<WorkspaceSearchToolPort>& binding)
+{
+    if (binding.lifetime.isCancellationRequested()) return {};
+    ToolDescription descriptor;
+    const auto call = binding.service.withService([&](WorkspaceSearchToolPort& port) { descriptor = port.describe(); });
+    if (!call.hasValue() || binding.lifetime.isCancellationRequested() || descriptor.name != workspaceSearchToolName ||
+        descriptor.function.value("name").toString() != descriptor.name || descriptor.generation.isEmpty()) return {};
+    return descriptor;
+}
+
 struct Orchestration::State final : OwnerWork {
     State(pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness, RunInput input,
           bool offerMaterials, Delta delta, Update update, std::function<bool()> cancelled,
@@ -181,6 +201,7 @@ struct Orchestration::State final : OwnerWork {
     pr::ServiceRef<ModelPort> model;
     pr::ServiceRef<HarnessPort> harness;
     std::optional<WorkspaceSearchPorts> workspace;
+    std::optional<ToolDescription> workspaceSkillTool;
     RunInput input;
     bool offerMaterials;
     Delta delta;
@@ -198,10 +219,26 @@ struct Orchestration::State final : OwnerWork {
     int retainedOmissions = 0;
     bool contextUnsupported = false;
 
-    bool workspaceProviderRetired() const
+    bool workspaceBindingRetired() const
     {
         return workspace && (workspaceSearchLifetime.isCancellationRequested() || workspaceReadLifetime.isCancellationRequested() ||
             (!available(workspace->literal) && !available(workspace->query)));
+    }
+
+    bool workspaceProviderRetired() const
+    {
+        if (workspaceBindingRetired()) return true;
+        if (!workspaceSkillTool) return false;
+        const auto current = literalWorkspaceSearchTool(*workspace->literal);
+        return !current || !sameWorkspaceSearchTool(*workspaceSkillTool, *current);
+    }
+
+    bool workspaceSkillRevoked() const { return workspaceSkillTool && (cancelled() || workspaceProviderRetired()); }
+
+    bool acceptsWorkspaceSkillTool(WorkspaceSearchToolPort& port) const
+    {
+        return !workspaceSkillTool || (!cancelled() && !workspace->literal->lifetime.isCancellationRequested() &&
+                                      sameWorkspaceSearchTool(*workspaceSkillTool, port.describe()));
     }
 
     bool contextProviderRetired() const { return context && context->lifetime.isCancellationRequested(); }
@@ -218,12 +255,16 @@ struct Orchestration::State final : OwnerWork {
     Delta stream()
     {
         return [this](const QString& text) {
-            if (delta && !cancelled() && !workspaceProviderRetired() && !contextProviderRetired()) delta(text);
+            if (delta && !cancelled() && !workspaceBindingRetired() && !contextProviderRetired()) delta(text);
         };
     }
 
     void workspaceCatalog()
     {
+        if (workspaceSkillTool) {
+            advertised.append(*workspaceSkillTool);
+            return;
+        }
         if (available(workspace->literal)) {
             ToolDescription descriptor;
             const auto access = workspace->literal->service.withService([&](WorkspaceSearchToolPort& port) { descriptor = port.describe(); });
@@ -297,7 +338,8 @@ struct Orchestration::State final : OwnerWork {
         checkAdmission();
         auto output = std::make_shared<AgentContextMeasurement>();
         return invoke([&] {
-            return context->service.invoke([request = std::move(request), omittedPairs, output](AgentContextPort& port) mutable {
+            return context->service.invoke([this, request = std::move(request), omittedPairs, output](AgentContextPort& port) mutable {
+                if (workspaceSkillRevoked()) return pr::failedTask(workspaceSearchSkillExpired());
                 return port.measure(std::move(request), omittedPairs, output);
             });
         }, [this, output] {
@@ -379,10 +421,12 @@ struct Orchestration::State final : OwnerWork {
             if (!preparedCall.isEmpty()) {
                 return context->service.invoke([this, runId = std::move(request.runId), cancel = request.cancel,
                                                 receipt = std::move(preparedCall), output](AgentContextPort& port) mutable {
+                    if (workspaceSkillRevoked()) return pr::failedTask(workspaceSearchSkillExpired());
                     return port.generateMeasured(std::move(runId), std::move(receipt), std::move(cancel), stream(), output);
                 });
             }
             return model.invoke([this, request = std::move(request), output](ModelPort& port) mutable {
+                if (workspaceSkillRevoked()) return pr::failedTask(workspaceSearchSkillExpired());
                 return port.generate(std::move(request), stream(), output);
             });
         }, [this, output, workspaceCallLimit] {
@@ -425,12 +469,18 @@ struct Orchestration::State final : OwnerWork {
         else workspaceSearchLifetime = binding->lifetime;
         workspaceAnswer = [this, service = binding->service](const QString& action, bool allow) {
             bool accepted = false;
-            const auto access = service.withService([&](Port& port) { accepted = port.answer(input.runId, action, allow); });
+            const auto access = service.withService([&](Port& port) {
+                if constexpr (std::is_same_v<Port, WorkspaceSearchToolPort>)
+                    if (!acceptsWorkspaceSkillTool(port)) return;
+                accepted = port.answer(input.runId, action, allow);
+            });
             return access.hasValue() && accepted;
         };
         auto output = std::make_shared<ToolReply>();
         return invoke([&] {
             return binding->service.invoke([this, action = std::move(action), output](Port& port) mutable {
+                if constexpr (std::is_same_v<Port, WorkspaceSearchToolPort>)
+                    if (!acceptsWorkspaceSkillTool(port)) return pr::failedTask(workspaceSearchSkillExpired());
                 return port.execute(std::move(action), input.cancel, update, output);
             });
         }, [this, output] {
@@ -461,6 +511,8 @@ struct Orchestration::State final : OwnerWork {
         const auto action = QString::fromStdString(id);
         const auto wire = QString::fromStdString(wireCall);
         const auto generation = QString::fromStdString(tool.generation);
+        if (workspaceSkillTool && (tool.name != workspaceSearchToolName || generation != workspaceSkillTool->generation))
+            throw engine::Error(engine::Code::Protocol, "Workspace search skill received a different tool");
         if (tool.name == workspaceReadToolName) {
             const auto file = workspaceReadToolArguments(QString::fromStdString(raw));
             if (!file || !discoveredFiles.contains(*file))
@@ -501,6 +553,30 @@ struct Orchestration::State final : OwnerWork {
         };
         hooks.cancelled = cancelled;
         return engine::run(prompt, std::move(hooks));
+    }
+
+    std::string runWorkspaceSearchSkill(const pr::ServiceRef<WorkspaceSearchSkillModelPort>& gateway, const QString& presetId)
+    {
+        if (cancelled()) throw engine::Error(engine::Code::Cancelled, "Skill Run cancelled");
+        const auto instructions = activateSkill(presetId, [this] { return loom_ai::skills::activateWorkspaceSearchSkill(*workspaceSkillTool); });
+        const WorkspaceSearchSkillActivation activation{input.runId, presetId, instructions, workspaceSkillTool->generation};
+        onOwner([&] {
+            checkAdmission();
+            if (!matchesWorkspaceSearchSkillActivation(activation, input.runId, presetId, workspaceSkillTool->generation))
+                throw engine::Error(engine::Code::Protocol, "Workspace search skill activation does not match the selected Run");
+            return invoke([&] {
+                return gateway.invoke([this, activation](WorkspaceSearchSkillModelPort& port) {
+                    if (workspaceSkillRevoked()) return pr::failedTask(workspaceSearchSkillExpired());
+                    return port.activate(activation, input.cancel);
+                });
+            }, [this, presetId] {
+                checkAdmission();
+                if (update) update({"skill.activated", "skill_activated", presetId});
+                checkAdmission();
+                return true;
+            });
+        }).get();
+        return runAgent(input.prompt.toStdString());
     }
 
     std::string runWorkflow(const WorkflowPorts& ports, const QString& directory)
@@ -718,6 +794,17 @@ void Orchestration::startWorkspaceSearch(WorkspaceSearchPorts ports)
 {
     state_->workspace = std::move(ports);
     start();
+}
+
+void Orchestration::startWorkspaceSearchSkill(pr::ServiceRef<WorkspaceSearchSkillModelPort> gateway, QString presetId,
+                                              BoundPort<WorkspaceSearchToolPort> literal, ToolDescription descriptor)
+{
+    auto* state = state_.get();
+    state->workspace = WorkspaceSearchPorts{std::move(literal), {}, {}};
+    state->workspaceSkillTool = std::move(descriptor);
+    state->launch([state, gateway = std::move(gateway), presetId = std::move(presetId)] {
+        return state->runWorkspaceSearchSkill(gateway, presetId);
+    });
 }
 
 void Orchestration::startWorkflow(const WorkflowPorts& ports, const QString& directory)

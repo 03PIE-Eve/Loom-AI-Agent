@@ -28,6 +28,8 @@ The optional goal control service uses Contracts 1.31 to run the current goal to
 
 With the Contracts 1.32 goal workspace search gateway, Wuwe can request one literal search in an authorized goal round. The gateway brokers the Harness approval and Files search. Agent returns the original report, search receipt, and any accepted pause proposal for the session owner to settle.
 
+With the Contracts 1.33 workspace search skill gateway and the literal Harness tool, Agent exposes the **工作区检索审阅** preset for manual selection. Wuwe checks the dependency and activates the selected revision before the first model request. The active Run uses only literal search and keeps each action behind the existing Harness approval.
+
 ## Conversation reminder proposals
 
 The optional reminder proposal service runs one Wuwe decision with an empty tool catalog. It forwards only an admitted request ID to the LLM gateway, checks the typed decision and returns it to the session owner. The session owner presents the proposed operation for confirmation. Harness owns reminder edits and delivery. Cancelling the request or retiring the model gateway drains the admitted model call before releasing the proposal service.
