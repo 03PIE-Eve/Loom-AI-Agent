@@ -6,13 +6,6 @@
 
 namespace loom_ai::delegation {
 namespace ma = wuwe::agent::multi_agent;
-namespace {
-
-struct Member {
-    const char* id;
-    const char* name;
-    const char* capability;
-};
 
 Member describe(Role role)
 {
@@ -22,8 +15,6 @@ Member describe(Role role)
     }
     throw engine::Error(engine::Code::Protocol, "Unknown delegated member role");
 }
-
-} // namespace
 
 const char* roleId(Role role)
 {

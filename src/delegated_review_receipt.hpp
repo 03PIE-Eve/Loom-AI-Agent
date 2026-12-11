@@ -1,10 +1,13 @@
 #pragma once
 
 #include "delegated_review.hpp"
+#include <QByteArray>
 #include <QString>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+
+class QLockFile;
 
 namespace loom_ai::delegation {
 
@@ -41,5 +44,40 @@ private:
     struct State;
     std::unique_ptr<State> state_;
 };
+
+namespace receipt_detail {
+
+// Shared storage namespace across every delegated Run format.
+struct ParentPaths {
+    QString store;
+    QString parent;
+
+    QString marker() const;
+    QString receipt() const;
+    QString lock() const;
+};
+
+struct SingleRecord {
+    QString child;
+    QString member;
+    ReceiptStatus status;
+};
+
+QString sha256(const QByteArray&);
+bool validDigest(const QString&);
+QString parentDigest(const QString& parentRunId);
+ParentPaths parentPaths(const QString& directory, const QString& parentRunId);
+bool hasStore(const ParentPaths&);
+void createStore(const ParentPaths&);
+void createMarker(const ParentPaths&);
+void acquire(QLockFile&);
+std::optional<QByteArray> read(const ParentPaths&);
+void write(const ParentPaths&, const QByteArray&);
+QLatin1String statusName(ReceiptStatus);
+std::optional<ReceiptStatus> readStatus(const QString&);
+bool unsettled(ReceiptStatus);
+SingleRecord decodeSingle(const ParentPaths&, const QString& reviewerChild, const QByteArray&);
+
+} // namespace receipt_detail
 
 } // namespace loom_ai::delegation
