@@ -38,6 +38,13 @@ target_link_libraries(loom_ai_goal_round_tests PRIVATE loom_ai_agent_service Plu
 add_test(NAME loom_ai.goal_round COMMAND loom_ai_goal_round_tests)
 set_tests_properties(loom_ai.goal_round PROPERTIES TIMEOUT 30)
 
+add_executable(loom_ai_goal_control_tests goal_control_tests.cpp)
+target_link_libraries(loom_ai_goal_control_tests PRIVATE loom_ai_agent_service loom_ai_agent_engine PluginRuntime::Qt)
+foreach(mode IN ITEMS protocol rejections gateway-retirement agent-retirement)
+    add_test(NAME loom_ai.goal_control_${mode} COMMAND loom_ai_goal_control_tests ${mode})
+    set_tests_properties(loom_ai.goal_control_${mode} PROPERTIES TIMEOUT 35)
+endforeach()
+
 add_executable(loom_ai_workspace_search_tests workspace_search_tests.cpp)
 target_link_libraries(loom_ai_workspace_search_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
 add_test(NAME loom_ai.agent_workspace_search COMMAND loom_ai_workspace_search_tests)

@@ -3,3 +3,4 @@
 #include <loom_ai/conversation_goal.hpp>
 
 plugin_runtime::Runtime goalRoundRuntime();
+plugin_runtime::Runtime goalControlRuntime();

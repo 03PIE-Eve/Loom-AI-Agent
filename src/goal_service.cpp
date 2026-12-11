@@ -9,17 +9,29 @@ using namespace loom_ai::ports;
 using pr::ErrorCode;
 using pr::makeError;
 
-struct ActiveRound {
-    pr::CancellationSource stop;
-    pr::CancellationToken caller;
-    std::shared_ptr<GoalRoundReply> output;
-    pr::Promise<void> done;
-    std::unique_ptr<GoalOrchestration> worker;
-};
+bool validRound(const GoalRoundId& round)
+{
+    return !round.runId.trimmed().isEmpty() && !round.goalId.trimmed().isEmpty() && round.revision &&
+        round.number >= 1 && round.number <= maxGoalRounds;
+}
 
-class GoalRounds final : public GoalRoundPort {
+bool validRound(const GoalControlScope& scope) { return validGoalControlScope(scope); }
+
+const QString& runId(const GoalRoundId& round) { return round.runId; }
+const QString& runId(const GoalControlScope& scope) { return scope.round.runId; }
+
+template<class RoundPort, class ModelPort, class Identity, class Reply, class Worker>
+class GoalRounds final : public RoundPort {
+    struct ActiveRound {
+        pr::CancellationSource stop;
+        pr::CancellationToken caller;
+        std::shared_ptr<Reply> output;
+        pr::Promise<void> done;
+        std::unique_ptr<Worker> worker;
+    };
+
 public:
-    explicit GoalRounds(pr::ServiceRef<GoalModelPort> model) : model_(std::move(model))
+    explicit GoalRounds(pr::ServiceRef<ModelPort> model) : model_(std::move(model))
     {
         timer_.setInterval(15);
         QObject::connect(&timer_, &QTimer::timeout, &timer_, [this] { poll(); });
@@ -27,18 +39,17 @@ public:
 
     void bindLifetime(pr::CancellationToken value) { lifetime_ = std::move(value); }
 
-    Task run(GoalRoundId round, pr::CancellationToken caller, std::shared_ptr<GoalRoundReply> output) override
+    Task run(Identity round, pr::CancellationToken caller, std::shared_ptr<Reply> output) override
     {
         if (retiring_ || lifetime_.isCancellationRequested())
             return pr::failedTask(makeError(ErrorCode::ServiceRetiring, "Goal service is retiring"));
-        if (round.runId.trimmed().isEmpty() || round.goalId.trimmed().isEmpty() || !round.revision ||
-            round.number < 1 || round.number > maxGoalRounds || !output)
+        if (!validRound(round) || !output)
             return pr::failedTask(makeError(ErrorCode::InvalidArgument, "Invalid goal round identity or output"));
         if (caller.isCancellationRequested()) return pr::failedTask(cancelled());
-        if (active_.contains(round.runId))
+        const auto id = runId(round);
+        if (active_.contains(id))
             return pr::failedTask(makeError(ErrorCode::ConfigConflict, "Goal Run is already active"));
 
-        const auto id = round.runId;
         auto work = std::make_shared<ActiveRound>();
         work->caller = caller;
         work->output = std::move(output);
@@ -46,7 +57,7 @@ public:
         if (!timer_.isActive()) timer_.start();
         try {
             const auto token = work->stop.token();
-            work->worker = std::make_unique<GoalOrchestration>(std::move(round), token, [token, caller, lifetime = lifetime_] {
+            work->worker = std::make_unique<Worker>(std::move(round), token, [token, caller, lifetime = lifetime_] {
                 return token.isCancellationRequested() || caller.isCancellationRequested() || lifetime.isCancellationRequested();
             });
             work->worker->start(model_);
@@ -99,29 +110,41 @@ private:
         }
     }
 
-    pr::ServiceRef<GoalModelPort> model_;
+    pr::ServiceRef<ModelPort> model_;
     pr::CancellationToken lifetime_;
     QHash<QString, std::shared_ptr<ActiveRound>> active_;
     QTimer timer_;
     pr::Promise<void> drained_;
     bool retiring_ = false;
 };
-}
-
-plugin_runtime::Runtime goalRoundRuntime()
+template<class RoundPort, class ModelPort, class Identity, class Reply, class Worker>
+pr::Runtime goalRuntime(const char* modelKey, const char* roundKey, const char* effectName)
 {
-    return pr::Runtime([](pr::Context context) {
-        auto gateway = context.consume<GoalModelPort>({goalModelKey});
+    return pr::Runtime([modelKey, roundKey, effectName](pr::Context context) {
+        auto gateway = context.consume<ModelPort>({modelKey});
         if (!gateway.hasValue()) return pr::failedTask(gateway.error());
-        auto service = std::make_shared<GoalRounds>(gateway.value());
+        auto service = std::make_shared<GoalRounds<RoundPort, ModelPort, Identity, Reply, Worker>>(gateway.value());
         const auto lifetime = context.effect([service](pr::EffectSetupContext scope) {
             service->bindLifetime(scope.cancellation());
             const auto cleanup = scope.addCleanup([service] { return service->retire(); });
             return cleanup.hasValue() ? pr::completedTask() : pr::failedTask(cleanup.error());
-        }, "agent.goal-rounds");
+        }, effectName);
         if (!lifetime.hasValue()) return pr::failedTask(lifetime.error());
-        const auto output = context.provide<GoalRoundPort>({goalRoundKey}, service);
+        const auto output = context.provide<RoundPort>({roundKey}, service);
         return output.hasValue() ? lifetime.value().ready() : pr::failedTask(output.error());
-    }, {pr::ServiceRequirement::of<GoalModelPort>({goalModelKey})},
-       {pr::ServiceOutput::of<GoalRoundPort>({goalRoundKey})});
+    }, {pr::ServiceRequirement::of<ModelPort>({modelKey})},
+       {pr::ServiceOutput::of<RoundPort>({roundKey})});
+}
+} // namespace
+
+plugin_runtime::Runtime goalRoundRuntime()
+{
+    return goalRuntime<GoalRoundPort, GoalModelPort, GoalRoundId, GoalRoundReply, GoalOrchestration>(
+        goalModelKey, goalRoundKey, "agent.goal-rounds");
+}
+
+plugin_runtime::Runtime goalControlRuntime()
+{
+    return goalRuntime<GoalControlRoundPort, GoalControlModelPort, GoalControlScope, GoalControlRoundResult,
+                       GoalControlOrchestration>(goalControlModelKey, goalControlRoundKey, "agent.goal-control");
 }

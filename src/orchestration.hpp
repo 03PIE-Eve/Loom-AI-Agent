@@ -4,6 +4,7 @@
 #include <loom_ai/agent_context.hpp>
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/goal_control.hpp>
 #include <loom_ai/reminder_proposal.hpp>
 #include <loom_ai/skills.hpp>
 #include <loom_ai/skill_routing.hpp>
@@ -68,6 +69,19 @@ public:
     ~GoalOrchestration();
     void start(plugin_runtime::ServiceRef<loom_ai::ports::GoalModelPort> gateway);
     std::optional<plugin_runtime::Result<loom_ai::ports::GoalRoundReply>> poll();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+class GoalControlOrchestration {
+public:
+    GoalControlOrchestration(loom_ai::ports::GoalControlScope scope, plugin_runtime::CancellationToken cancel,
+                             std::function<bool()> cancelled);
+    ~GoalControlOrchestration();
+    void start(plugin_runtime::ServiceRef<loom_ai::ports::GoalControlModelPort> gateway);
+    std::optional<plugin_runtime::Result<loom_ai::ports::GoalControlRoundResult>> poll();
 
 private:
     struct State;
