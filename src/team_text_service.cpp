@@ -6,11 +6,13 @@
 #include "team_text_engine.hpp"
 #include "team_text_receipt.hpp"
 #include "wuwe_engine.hpp"
-#include <loom_ai/team_text.hpp>
+#include <loom_ai/team_text_board.hpp>
 #include <QHash>
 #include <QTimer>
 #include <QUuid>
 #include <chrono>
+#include <list>
+#include <mutex>
 
 namespace {
 namespace pr = plugin_runtime;
@@ -19,6 +21,8 @@ namespace team_text = loom_ai::team_text;
 using namespace loom_ai::ports;
 using pr::ErrorCode;
 using pr::makeError;
+using Board = std::optional<TeamTextBoardSnapshot>;
+using BoardReply = pr::Result<Board>;
 
 struct SummarySkill {
     TeamTextDefinition definition;
@@ -66,6 +70,45 @@ ErrorCode receiptError(dg::ReceiptErrorCode code)
     case dg::ReceiptErrorCode::Storage: return ErrorCode::ConfigIo;
     }
     return ErrorCode::CallbackFailed;
+}
+
+WorkflowStatus receiptStatus(dg::ReceiptStatus status)
+{
+    switch (status) {
+    case dg::ReceiptStatus::Completed: return WorkflowStatus::Completed;
+    case dg::ReceiptStatus::Failed: return WorkflowStatus::Failed;
+    case dg::ReceiptStatus::Cancelled: return WorkflowStatus::Cancelled;
+    case dg::ReceiptStatus::Interrupted: return WorkflowStatus::Interrupted;
+    case dg::ReceiptStatus::Accepted:
+    case dg::ReceiptStatus::Started: break;
+    }
+    throw loom_ai::engine::Error(loom_ai::engine::Code::Protocol, "Team board receipt is not sealed");
+}
+
+BoardReply inspectReceipt(const QString& directory, const TeamTextIdentity& identity)
+{
+    try {
+        const auto saved = dg::TeamTextReceipt::inspect(directory, identity);
+        if (!saved) return BoardReply::success(std::nullopt);
+        TeamTextBoardSnapshot result{identity, TeamTextBoardSource::Receipt, {}};
+        for (const auto& entry : *saved) {
+            const auto& assignment = entry.assignment;
+            const auto role = assignment.child.role == TeamTextRole::Reviewer ? dg::Role::Reviewer : dg::Role::Summarizer;
+            const auto label = QString::fromLatin1(dg::describe(role).name);
+            result.roles.append({assignment.child, {assignment.memberId, label, receiptStatus(entry.status)}});
+        }
+        if (!validTeamTextBoard(identity, result))
+            return BoardReply::failure(makeError(ErrorCode::AbiProtocol, "Invalid recovered team board"));
+        return BoardReply::success(std::move(result));
+    } catch (const dg::ReceiptError& error) {
+        if (error.code == dg::ReceiptErrorCode::Busy || error.code == dg::ReceiptErrorCode::Duplicate)
+            return BoardReply::success(std::nullopt);
+        return BoardReply::failure(makeError(receiptError(error.code), "Cannot read team board receipt"));
+    } catch (const loom_ai::engine::Error& error) {
+        return BoardReply::failure(makeError(ErrorCode::AbiProtocol, error.what()));
+    } catch (...) {
+        return BoardReply::failure(makeError(ErrorCode::CallbackFailed, "Cannot inspect team board"));
+    }
 }
 
 TeamTextModelRequest roleRequest(const TeamTextIdentity& identity, TeamTextRole role, QString instructions = {})
@@ -133,6 +176,17 @@ public:
 
     Task task() const { return done_.task(); }
 
+    Board board(const TeamTextIdentity& expected) const
+    {
+        if (!sameTeamTextIdentity(identity_, expected)) return std::nullopt;
+        team_text::BoardReader reader;
+        {
+            const std::lock_guard lock(boardMutex_);
+            reader = boardReader_;
+        }
+        return reader ? Board{reader()} : std::nullopt;
+    }
+
     void launch(pr::ServiceRef<TeamTextModelPort> gateway, QString directory, QString generation)
     {
         using Result = pr::Result<TeamTextResult>;
@@ -150,6 +204,10 @@ public:
                 };
                 hooks.finished = [&](const team_text::Assignment& assignment, const TeamTextRoleResult& result) {
                     receipt.settle(assignment, result);
+                };
+                hooks.boardReady = [this](team_text::BoardReader reader) {
+                    const std::lock_guard lock(boardMutex_);
+                    boardReader_ = std::move(reader);
                 };
                 return Result::success(team_text::run(identity_, assignments, hooks));
             } catch (const dg::ReceiptError& error) {
@@ -191,10 +249,12 @@ private:
     RoleCall summarizer_;
     std::shared_ptr<TeamTextResult> output_;
     pr::Promise<void> done_;
+    mutable std::mutex boardMutex_;
+    team_text::BoardReader boardReader_;
     std::future<pr::Result<TeamTextResult>> worker_;
 };
 
-class TeamTextService final : public QObject, public TeamTextPort {
+class TeamTextService final : public QObject, public TeamTextPort, public TeamTextBoardPort {
 public:
     TeamTextService(pr::ServiceRef<TeamTextModelPort> gateway, QString directory, SummarySkill skill)
         : gateway_(std::move(gateway)), directory_(std::move(directory)), skill_(std::move(skill))
@@ -233,6 +293,40 @@ public:
         return pending;
     }
 
+    Task inspect(TeamTextIdentity identity, pr::CancellationToken caller, std::shared_ptr<Board> output) override
+    {
+        if (!output || !validTeamTextIdentity(identity))
+            return pr::failedTask(makeError(ErrorCode::InvalidArgument, "Invalid team board query"));
+        if (stopping() || caller.isCancellationRequested()) return pr::failedTask(cancelledError());
+
+        if (const auto work = active_.value(identity.owner.runId)) {
+            try {
+                auto result = work->board(identity);
+                if (stopping() || caller.isCancellationRequested()) return pr::failedTask(cancelledError());
+                *output = std::move(result);
+                return pr::completedTask();
+            } catch (const loom_ai::engine::Error& error) {
+                return pr::failedTask(makeError(ErrorCode::AbiProtocol, error.what()));
+            } catch (...) {
+                return pr::failedTask(makeError(ErrorCode::CallbackFailed, "Cannot inspect live team board"));
+            }
+        }
+
+        try {
+            auto worker = std::async(std::launch::async, [directory = directory_, identity = std::move(identity), caller,
+                                                         lifetime = lifetime_, retirement = retirement_.token()] {
+                if (caller.isCancellationRequested() || lifetime.isCancellationRequested() || retirement.isCancellationRequested())
+                    return BoardReply::failure(cancelledError());
+                return inspectReceipt(directory, identity);
+            });
+            auto& read = reads_.emplace_back(BoardRead{std::move(caller), std::move(output), {}, std::move(worker)});
+            if (!timer_.isActive()) timer_.start();
+            return read.done.task();
+        } catch (...) {
+            return pr::failedTask(makeError(ErrorCode::CallbackFailed, "Cannot start team board read"));
+        }
+    }
+
     Task retire()
     {
         retirement_.requestCancel();
@@ -241,6 +335,13 @@ public:
     }
 
 private:
+    struct BoardRead {
+        pr::CancellationToken caller;
+        std::shared_ptr<Board> output;
+        pr::Promise<void> done;
+        std::future<BoardReply> worker;
+    };
+
     bool stopping() const
     {
         return lifetime_.isCancellationRequested() || retirement_.token().isCancellationRequested();
@@ -251,6 +352,22 @@ private:
         const auto pending = active_;
         for (auto entry = pending.cbegin(); entry != pending.cend(); ++entry)
             if (auto result = entry.value()->poll()) finish(entry.key(), entry.value(), std::move(*result));
+        for (auto entry = reads_.begin(); entry != reads_.end();) {
+            if (entry->worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                ++entry;
+                continue;
+            }
+            auto read = std::move(*entry);
+            entry = reads_.erase(entry);
+            auto result = read.worker.get();
+            if (stopping() || read.caller.isCancellationRequested()) read.done.reject(cancelledError());
+            else if (!result.hasValue()) read.done.reject(result.error());
+            else {
+                *read.output = std::move(result.value());
+                read.done.resolve();
+            }
+        }
+        finishDrain();
     }
 
     void finish(const QString& key, const std::shared_ptr<TeamWork>& work, pr::Result<TeamTextResult> result)
@@ -262,7 +379,7 @@ private:
 
     void finishDrain()
     {
-        if (!active_.isEmpty()) return;
+        if (!active_.isEmpty() || !reads_.empty()) return;
         timer_.stop();
         if (stopping() && !drained_.task().isReady()) drained_.resolve();
     }
@@ -274,6 +391,7 @@ private:
     pr::CancellationToken lifetime_;
     pr::CancellationSource retirement_;
     QHash<QString, std::shared_ptr<TeamWork>> active_;
+    std::list<BoardRead> reads_;
     QTimer timer_;
     pr::Promise<void> drained_;
 };
@@ -296,7 +414,9 @@ plugin_runtime::Runtime teamTextRuntime()
         }, "agent.team-text");
         if (!lifetime.hasValue()) return pr::failedTask(lifetime.error());
         const auto provided = context.provide<TeamTextPort>({teamTextKey}, service);
-        return provided.hasValue() ? lifetime.value().ready() : pr::failedTask(provided.error());
+        if (!provided.hasValue()) return pr::failedTask(provided.error());
+        const auto board = context.provide<TeamTextBoardPort>({teamTextBoardKey}, service);
+        return board.hasValue() ? lifetime.value().ready() : pr::failedTask(board.error());
     }, {pr::ServiceRequirement::of<TeamTextModelPort>({teamTextModelKey})},
-       {pr::ServiceOutput::of<TeamTextPort>({teamTextKey})});
+       {pr::ServiceOutput::of<TeamTextPort>({teamTextKey}), pr::ServiceOutput::of<TeamTextBoardPort>({teamTextBoardKey})});
 }
