@@ -42,6 +42,12 @@ The optional `UserQuestionPort` is available when a compatible session owner sup
 
 Wuwe keeps its checkpoint in the Agent's private SQLite journal. Waiting uses no running model request or worker. A provider restart preserves completed waits at the same storage location. An explicit cancellation retires the matching pending batch. The instance's optional `questionJournalDir` is an absolute journal directory. Its default is `loom-ai-agent/questions` under the application's local data directory. [Shared contract](https://github.com/03PIE-Eve/Loom-AI-LLM/blob/3e2d1f1942e8e3fc3e6e850a96a83fe086393fa1/contracts/include/loom_ai/user_question.hpp) · [SQLite sources](third_party/sqlite/README.md)
 
+## Workflow templates
+
+The optional `WorkflowTemplatePort` binds to a compatible `WorkflowStageModelPort`. The first template, “需求与方案对照审阅”, extracts acceptance criteria from the user's requirements, checks the proposal against each criterion and publishes a Markdown comparison. The Agent verifies the source quotations and publishes typed phase and member states. This text workflow uses the model gateway and Wuwe Planning.
+
+The session owner admits each stage on the original model route. The Agent records verified phase results beneath `workflowDir/templates` and reuses them on explicit resume of the same Run. Inspecting a checkpoint or a completed report makes no model request. An interrupted model stage receives a new attempt identity on resume. Cancelling the workflow stops further stages. [Workflow design](src/workflow-design.md#需求与方案对照审阅)
+
 ## Preset policies and tools
 
 The Agent owns the preset catalog and selects the policy once when it accepts a Run. The LLM page stores the conversation preference and records the accepted preset with the Run. The `materials` policy offers `read_material` when the Harness advertises it. Each model step captures the current generation, and the Harness checks generation and permission again before execution. The `analysis` policy accepts messages alone and supplies an empty tool catalog. Both policies reject calls outside their advertised catalog. Unknown preset IDs fail before a model request.
@@ -64,7 +70,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.26 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.28 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release
