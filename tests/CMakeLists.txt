@@ -68,3 +68,10 @@ foreach(mode IN ITEMS protocol failure-cancel retirement interrupted-dispatch cr
     add_test(NAME loom_ai.workflow_template_${mode} COMMAND loom_ai_workflow_template_tests ${mode})
     set_tests_properties(loom_ai.workflow_template_${mode} PROPERTIES TIMEOUT 45)
 endforeach()
+
+add_executable(loom_ai_team_text_tests team_text_tests.cpp)
+target_link_libraries(loom_ai_team_text_tests PRIVATE loom_ai_agent_service loom_ai_agent_engine PluginRuntime::Qt)
+foreach(mode IN ITEMS parallel parent-cancel gateway-retirement agent-retirement cold-storage process-crash native-worker-drain)
+    add_test(NAME loom_ai.team_text_${mode} COMMAND loom_ai_team_text_tests ${mode})
+    set_tests_properties(loom_ai.team_text_${mode} PROPERTIES TIMEOUT 45)
+endforeach()

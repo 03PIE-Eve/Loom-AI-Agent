@@ -8,6 +8,8 @@ Wuwe 1.0.0 owns the model/tool loop. The independent Agent package links its C++
 
 This plugin uses Wuwe's runner, Planning, team runtime and Skills APIs with host-supplied adapters. Its pinned archive supplies the headers, JSON dependency, LLM support files and Skills source files. The normal Release preset builds them offline with the same MSVC toolchain and dynamic CRT as the host. The archive and its regeneration instructions are in [third_party/wuwe](third_party/wuwe/UPSTREAM.md).
 
+The optional `TeamTextPort` runs review and structured summary concurrently under one parent Run, with a separate model call and cancellation source for each role. It mounts when the session owner supplies the versioned `TeamTextModelPort`. Parent completion waits for both children and their model calls to drain. The shared parent receipt preserves each role's outcome across an interruption. [Team execution design](src/delegated-review-design.md#b-091b-双角色并行)
+
 ## Run ownership
 
 The root owns a child Runtime that requires the model and Harness services. The child publishes the Agent endpoint when both dependencies resolve. Each accepted Run has a cancellation source, public update stream and completion promise. Wuwe drives the conversation on a worker. A model adapter publishes the available tool descriptions for each model call. A tool adapter sends requested actions to Harness using the advertised generations. Harness owns approval and actual effects. The Agent returns only citations received from successful actions within the task's admitted material scope.
@@ -74,7 +76,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.28 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.29 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

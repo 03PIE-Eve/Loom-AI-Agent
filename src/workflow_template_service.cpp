@@ -1,5 +1,6 @@
 #include "workflow_template_service.hpp"
 
+#include "agent_workflow_directory.hpp"
 #include "coverage_review_engine.hpp"
 #include "coverage_review_template.hpp"
 #include "owner_port_work.hpp"
@@ -7,8 +8,6 @@
 #include <QDebug>
 #include <QDir>
 #include <QHash>
-#include <QJsonDocument>
-#include <QStandardPaths>
 #include <QTimer>
 #include <chrono>
 #include <vector>
@@ -273,18 +272,9 @@ pr::Runtime workflowTemplateRuntime()
     return pr::Runtime([](pr::Context context) {
         auto model = context.consume<WorkflowStageModelPort>({workflowStageModelKey});
         if (!model.hasValue()) return pr::failedTask(model.error());
-        const auto config = QJsonDocument::fromJson(QByteArray::fromStdString(context.config())).object();
-        const auto configured = config.value(QStringLiteral("workflowDir"));
-        auto directory = configured.toString();
-        if (!configured.isUndefined() && (!configured.isString() || !QDir::isAbsolutePath(directory)))
-            return pr::failedTask(makeError(ErrorCode::InvalidArgument, "workflowDir must be an absolute directory"));
-        if (directory.isEmpty()) {
-            const auto local = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-            if (!local.isEmpty()) directory = QDir(local).filePath(QStringLiteral("loom-ai-agent/workflows"));
-        }
-        if (directory.isEmpty()) return pr::failedTask(makeError(ErrorCode::ConfigIo, "No Agent workflow directory"));
-
-        auto service = std::make_shared<WorkflowTemplates>(model.value(), QDir(directory).filePath(QStringLiteral("templates")));
+        const auto directory = loom_ai::agent::workflowDirectory(context.config());
+        if (!directory.hasValue()) return pr::failedTask(directory.error());
+        auto service = std::make_shared<WorkflowTemplates>(model.value(), QDir(directory.value()).filePath(QStringLiteral("templates")));
         const auto lifetime = context.effect([service](pr::EffectSetupContext scope) {
             service->bindLifetime(scope.cancellation());
             auto cleanup = scope.addCleanup([service] { return service->retire(); });
