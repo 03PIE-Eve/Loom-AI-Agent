@@ -62,6 +62,8 @@ The Agent records one private lifecycle receipt per parent Run in `workflowDir/d
 
 For the parallel review and summary preset, Wuwe tracks both role assignments in one team session. The Agent's shared receipt records each claim, member generation and terminal result digest. Reopening preserves settled roles, marks unfinished roles interrupted and prevents another dispatch for the original Run. The LLM stores the reports in the conversation. [Team board design](src/delegated-review-design.md#b-092-共享任务板)
 
+Contracts 1.30 adds `TeamTextBoardPort` for the original Run. The Agent returns both role assignments from the same live Wuwe session or their terminal states from the saved receipt. The conversation owner can use this read-only status alongside its reports. [Team status design](src/delegated-review-design.md#b-094b-团队状态提供方)
+
 The “读取资料并生成摘要” preset uses Wuwe Planning to read one selected document after approval and summarize it through the LLM gateway. It appears when the optional workflow and receipt services are available. An explicit retry for the same task reconciles any earlier read against Harness's journal. A confirmed read can be reused with the current model permission. An uncertain or refused read stops the workflow. Each task's checkpoint stores step state, receipt identity and digests. The Agent configuration can set an absolute `workflowDir`; the default is `loom-ai-agent/workflows` under the application's local data directory.
 
 The “查找工作区内容” preset uses the optional Harness workspace search ports. Wuwe's first model request offers the available literal search, path glob and regular expression tools. Harness versions with only the literal port continue to offer literal search. The Agent accepts one proposed call across the entire first tool catalog and routes approval through the port that admitted the action. The provider's original call ID travels with Wuwe's local action ID and the published tool generation. The LLM owns the authorized directory and endpoint, and Harness owns the approval and uses Files for search. The Agent rejects workspace tool replies with material references. If the search returned files and a compatible Harness exposes `read_workspace_file`, the second model request offers one optional read of an exact discovered path. Harness requests separate approval before reading. The Agent sends at most one final model request after a successful read, with every tool withdrawn. A denied, failed or retired read ends the turn. The model can answer from the search results on the second request, including when an older Harness lacks the read port.
@@ -78,7 +80,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.29 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.30 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

@@ -70,6 +70,11 @@ Assignment assignmentForRole(const TeamTextIdentity& identity, TeamTextRole role
 
 using Metadata = std::map<std::string, std::string>;
 
+std::string assignmentKey(const std::string& childId)
+{
+    return "loom.team-text.assignment.v1/" + childId;
+}
+
 Metadata assignmentMetadata(const Assignment& assignment)
 {
     return {{"child", assignment.child.childId.toStdString()},
@@ -78,10 +83,58 @@ Metadata assignmentMetadata(const Assignment& assignment)
         {"generation", assignment.generation.toStdString()}};
 }
 
+WorkflowStatus boardStatus(ma::agent_task_status status)
+{
+    switch (status) {
+    case ma::agent_task_status::submitted:
+    case ma::agent_task_status::working: return WorkflowStatus::Running;
+    case ma::agent_task_status::completed: return WorkflowStatus::Completed;
+    case ma::agent_task_status::failed:
+    case ma::agent_task_status::blocked:
+    case ma::agent_task_status::timed_out: return WorkflowStatus::Failed;
+    case ma::agent_task_status::cancelled: return WorkflowStatus::Cancelled;
+    case ma::agent_task_status::input_required: break;
+    }
+    protocolError("Unexpected Wuwe team board task status");
+}
+
+BoardReader makeBoardReader(std::shared_ptr<ma::team_session> session, const TeamTextIdentity& identity,
+                            const Assignments& assignments, const Metadata& boardMetadata)
+{
+    TeamTextBoardSnapshot description{identity, TeamTextBoardSource::Live, {}};
+    for (const auto& assignment : assignments) {
+        const auto member = memberForRole(assignment.child.role);
+        description.roles.append({assignment.child, {assignment.memberId, QString::fromLatin1(member.name), WorkflowStatus::Pending}});
+    }
+    return [session = std::move(session), assignments, boardMetadata, description = std::move(description)] {
+        const auto board = session->snapshot();
+        if (board.id != description.identity.owner.runId.toStdString() || board.metadata != boardMetadata ||
+            board.shared_state.size() != assignments.size())
+            protocolError("Wuwe team board has wrong parent or assignments");
+
+        auto projected = description;
+        std::size_t claimed = 0;
+        for (std::size_t index = 0; index < assignments.size(); ++index) {
+            const auto& assignment = assignments[index];
+            const auto childId = assignment.child.childId.toStdString();
+            const auto recorded = board.shared_state.find(assignmentKey(childId));
+            if (recorded == board.shared_state.end() || recorded->second != nlohmann::json(assignmentMetadata(assignment)))
+                protocolError("Wuwe team board has a foreign role assignment");
+            const auto task = board.tasks.find(childId);
+            if (task == board.tasks.end()) continue;
+            projected.roles[static_cast<int>(index)].member.status = boardStatus(task->second);
+            ++claimed;
+        }
+        if (claimed != board.tasks.size() || !validTeamTextBoard(description.identity, projected))
+            protocolError("Wuwe team board has an invalid task snapshot");
+        return projected;
+    };
+}
+
 struct ChildWork {
     explicit ChildWork(const Assignment& expected)
         : assignment(expected), childId(assignment.child.childId.toStdString()),
-          boardKey("loom.team-text.assignment.v1/" + childId), member(memberForRole(assignment.child.role)),
+          boardKey(assignmentKey(childId)), member(memberForRole(assignment.child.role)),
           skills{member.capability}, metadata(assignmentMetadata(assignment)) {}
 
     ma::agent_task_request request(const std::string& session) const
@@ -265,6 +318,7 @@ ports::TeamTextResult run(const ports::TeamTextIdentity& identity, const Assignm
             }));
         requests.push_back(child.request(sessionId));
     }
+    if (hooks.boardReady) hooks.boardReady(makeBoardReader(session, identity, assignments, boardMetadata));
 
     // Cancellation goes through the owner call tokens. A Wuwe stop token or
     // timeout can return while an admitted executor is still using its bridge.

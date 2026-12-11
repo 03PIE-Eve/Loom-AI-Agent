@@ -80,3 +80,10 @@ add_executable(loom_ai_team_text_board_receipt_tests team_text_board_receipt_tes
 target_link_libraries(loom_ai_team_text_board_receipt_tests PRIVATE loom_ai_agent_service loom_ai_agent_engine PluginRuntime::Qt)
 add_test(NAME loom_ai.team_text_board_receipt COMMAND loom_ai_team_text_board_receipt_tests)
 set_tests_properties(loom_ai.team_text_board_receipt PROPERTIES TIMEOUT 30)
+
+add_executable(loom_ai_team_text_board_provider_tests team_text_board_provider_tests.cpp)
+target_link_libraries(loom_ai_team_text_board_provider_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt)
+foreach(mode IN ITEMS live gateway-retirement agent-retirement)
+    add_test(NAME loom_ai.team_text_board_${mode} COMMAND loom_ai_team_text_board_provider_tests ${mode})
+    set_tests_properties(loom_ai.team_text_board_${mode} PROPERTIES TIMEOUT 30)
+endforeach()
