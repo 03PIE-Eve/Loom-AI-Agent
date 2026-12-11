@@ -1,0 +1,18 @@
+set(archive "${CMAKE_CURRENT_SOURCE_DIR}/sqlite-amalgamation-3.55.0.zip")
+set(expected_sha256 "5f0458a9ca0ef82016dd6240e978bc6b4ece1ad04d28e6f7e538e9e9e3746132")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${archive}")
+file(SHA256 "${archive}" actual_sha256)
+if(NOT actual_sha256 STREQUAL expected_sha256)
+    message(FATAL_ERROR "Unexpected SQLite source archive digest: ${actual_sha256}")
+endif()
+
+string(SUBSTRING "${expected_sha256}" 0 12 source_id)
+set(upstream "${CMAKE_CURRENT_BINARY_DIR}/src-${source_id}")
+if(NOT EXISTS "${upstream}/.extracted")
+    file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${upstream}")
+    file(TOUCH "${upstream}/.extracted")
+endif()
+
+add_library(loom_ai_agent_sqlite STATIC "${upstream}/sqlite3.c")
+target_compile_definitions(loom_ai_agent_sqlite PRIVATE SQLITE_OMIT_LOAD_EXTENSION SQLITE_DQS=0)
+target_include_directories(loom_ai_agent_sqlite SYSTEM INTERFACE "${upstream}")
