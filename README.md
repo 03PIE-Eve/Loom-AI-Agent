@@ -30,6 +30,14 @@ The optional reminder proposal service runs one Wuwe decision with an empty tool
 
 The optional plan service generates a bounded list of proposed steps from admitted messages. The Agent advertises `plan` while this service is available, checks the typed response and publishes each returned step with a stable event ID. The final response contains the same checklist. These items describe proposed work and do not execute actions or report completion. An in-flight plan is cancelled when its provider retires. Other presets retain their original dependencies. The optional policies port reports whether each available preset accepts materials.
 
+## Plan review
+
+The optional `PlanReviewPort` is a separate child with a dependency on `PlanningPort`. A compatible session owner prepares a draft for one admitted Run. The Agent validates the ordered steps and uses Wuwe Planning to stop at an approval gate. The preparation settles with the frozen draft, so waiting for a user holds neither the model call nor the Wuwe worker.
+
+The session owner persists the draft and the explicit decision in scoped history. After a restart, the Agent can reconstruct its single gated checklist publication step from the digest of the exact saved draft. Approval advances that Wuwe step and rejection returns without executing it. The decision stage uses no model or tool calls. The session owner applies the accepted result to history once. Retirement cancels and drains work already issued. The ordinary `plan` preset retains its existing entry point and checklist. [Shared contract](https://github.com/03PIE-Eve/Loom-AI-LLM/blob/ffb7e94db30c82cc74fce381e7af9b77bf3500f5/contracts/include/loom_ai/plan_review.hpp)
+
+## Preset policies and tools
+
 The Agent owns the preset catalog and selects the policy once when it accepts a Run. The LLM page stores the conversation preference and records the accepted preset with the Run. The `materials` policy offers `read_material` when the Harness advertises it. Each model step captures the current generation, and the Harness checks generation and permission again before execution. The `analysis` policy accepts messages alone and supplies an empty tool catalog. Both policies reject calls outside their advertised catalog. Unknown preset IDs fail before a model request.
 
 Contracts 1.1 adds the optional `loom.ai.agent.presets/v1` endpoint alongside `loom.ai.agent/v1`. Adding a virtual method to the existing interface or extending its by-value `RunInput` would change the binary contract. Both published ports call the same Agent run loop. Clients using the original port get the default materials policy. Clients with 1.1 can discover IDs and display labels, start a Run with an explicit ID, and answer approvals via the original port. With an older Agent, the LLM can still invoke the original port. A saved non-default choice requires the preset-aware endpoint.
@@ -50,7 +58,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.24 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.26 CMake package. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

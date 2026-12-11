@@ -1,5 +1,6 @@
 #include "service.hpp"
 #include "goal_service.hpp"
+#include "plan_review_service.hpp"
 #include "reminder_service.hpp"
 #include "orchestration.hpp"
 #include "workflow_ports.hpp"
@@ -427,5 +428,7 @@ plugin_runtime::Task<void> activateAgent(plugin_runtime::Context context)
     const auto goals = context.inject(goalRoundRuntime());
     if (!goals.hasValue()) return failedTask(goals.error());
     const auto reminders = context.inject(reminderProposalRuntime());
-    return reminders.hasValue() ? completedTask() : failedTask(reminders.error());
+    if (!reminders.hasValue()) return failedTask(reminders.error());
+    const auto reviews = context.inject(planReviewRuntime());
+    return reviews.hasValue() ? completedTask() : failedTask(reviews.error());
 }
