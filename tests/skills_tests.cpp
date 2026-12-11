@@ -192,7 +192,8 @@ void service()
     auto model = registry.stage<ModelPort>({modelKey}, gateway).value();
     auto harness = registry.stage<HarnessPort>({harnessKey}, gateway).value();
     CHECK(model.publish().hasValue() && harness.publish().hasValue());
-    auto cfg = QJsonDocument(QJsonObject{{"skillsDir", tmp.path()}}).toJson(QJsonDocument::Compact).toStdString();
+    const auto workflow = tmp.filePath("workflow");
+    auto cfg = QJsonDocument(QJsonObject{{"skillsDir", tmp.path()}, {"workflowDir", workflow}}).toJson(QJsonDocument::Compact).toStdString();
     auto runtime = kernel.registerPlugin("skills-test", activateAgent).value();
     auto mounted = kernel.mount(runtime, cfg).value();
     wait([&] { return registry.find<AgentPresetPort>({agentPresetsKey}).hasValue(); });
@@ -254,6 +255,7 @@ void service()
     failure(active, pr::ErrorCode::OperationCancelled);
     wait([&] { return stop.isReady(); });
     CHECK(delivered == "first" && stop.tryResult()->value().quiescent && gateway->other == 0 && gateway->calls == 3);
+    CHECK(QDir(QDir(workflow).filePath("delegations")).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty());
     CHECK(skill.retire().hasValue() && skill.release().hasValue());
     CHECK(harness.retire().hasValue() && harness.release().hasValue());
     CHECK(model.retire().hasValue() && model.release().hasValue());
@@ -282,7 +284,10 @@ struct Router final : SkillRoutingPort {
         if (run == "detach") { choosing = stop; return decisionGate.task(); }
         if (run == "direct") { out->text = "plain answer"; stream(out->text); return pr::completedTask(); }
         if (run == "denied") return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Run is not authorized"));
-        const auto name = run == "older" ? "local.notes@1.2.3" : run == "unknown" ? "private@1.0.0" : "local.notes@2.0.0";
+        QString name = "local.notes@2.0.0";
+        if (run == "older") name = "local.notes@1.2.3";
+        if (run == "unknown") name = "private@1.0.0";
+        if (run == "auto-builtin-summary") name = "loom.summary@1.0.0";
         auto args = QString::fromUtf8(QJsonDocument(QJsonObject{{"name", name}}).toJson(QJsonDocument::Compact));
         if (run == "extra") args = R"({"name":"local.notes@2.0.0","instructions":"invented"})";
         if (run == "duplicate-key") args = R"({"name":"local.notes@1.2.3","name":"local.notes@2.0.0"})";
@@ -315,7 +320,8 @@ void routing()
     auto skill = registry.stage<SkillModelPort>({skillModelKey}, ordinary).value();
     CHECK(model.publish().hasValue() && harness.publish().hasValue() && skill.publish().hasValue());
     const auto runtime = kernel.registerPlugin("routing", activateAgent).value();
-    const auto cfg = QJsonDocument(QJsonObject{{"skillsDir", tmp.path()}}).toJson(QJsonDocument::Compact).toStdString();
+    const auto workflow = tmp.filePath("workflow");
+    const auto cfg = QJsonDocument(QJsonObject{{"skillsDir", tmp.path()}, {"workflowDir", workflow}}).toJson(QJsonDocument::Compact).toStdString();
     auto mounted = kernel.mount(runtime, cfg).value();
     wait([&] { return registry.find<AgentPresetPort>({agentPresetsKey}).hasValue(); });
     auto presets = registry.find<AgentPresetPort>({agentPresetsKey}).value();
@@ -345,6 +351,7 @@ void routing()
         return presets.invoke([&, id, material](AgentPresetPort& agent) {
             return agent.start({{id, "current only", material, {}, caller.token()}, "skill-routing"},
                 [&](const QString& delta) { streamed += delta; }, [&, id](const PublicUpdate& update) {
+                    CHECK(update.kind != "delegation_started" && update.kind != "delegation_completed");
                     if (update.kind == "skill_activated") {
                         CHECK(update.id == "skill.activated"); activated.append(update.text);
                         if (id == "cancel-on-activation") caller.requestCancel();
@@ -380,8 +387,11 @@ void routing()
     CHECK(matchesSkillInstructions(router->applied, router->instructions) && answer->text == "routed answer");
     finish(start("older"));
     CHECK(activated == QStringList{router->applied} && router->instructions == "old instructions");
+    finish(start("auto-builtin-summary"));
+    CHECK(activated == QStringList{router->applied} && skillRouteName(router->applied) == "loom.summary@1.0.0" &&
+          matchesSkillInstructions(router->applied, router->instructions) && answer->text == "routed answer");
     finish(start("repeat"), pr::ErrorCode::AbiProtocol);
-    CHECK(activated.size() == 1 && router->applications == 3);
+    CHECK(activated.size() == 1 && router->applications == 4);
     const int decisions = router->decisions;
     auto detaching = start("detach");
     wait([&]{ return router->decisions > decisions; });
@@ -390,7 +400,7 @@ void routing()
     CHECK(!detaching.isReady());
     router->decisionGate.resolve();
     finish(detaching, pr::ErrorCode::OperationCancelled);
-    CHECK(activated.isEmpty() && router->applications == 3 && skill.release().hasValue());
+    CHECK(activated.isEmpty() && router->applications == 4 && skill.release().hasValue());
     skill = registry.stage<SkillModelPort>({skillModelKey}, ordinary).value();
     CHECK(skill.publish().hasValue()); wait(listed);
     auto active = start("retire");
@@ -402,6 +412,7 @@ void routing()
     finish(active, pr::ErrorCode::OperationCancelled);
     wait([&]{ return stop.isReady(); });
     CHECK(stop.tryResult()->value().quiescent && streamed == "first" && ordinary->calls == 0 && ordinary->other == 0);
+    CHECK(QDir(QDir(workflow).filePath("delegations")).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty());
     CHECK(registration.retire().hasValue() && registration.release().hasValue());
     CHECK(skill.retire().hasValue() && skill.release().hasValue());
     CHECK(harness.retire().hasValue() && harness.release().hasValue());

@@ -50,7 +50,7 @@ public:
     void startWorkflow(const WorkflowPorts&, const QString& directory);
     void startDelegatedReview(plugin_runtime::ServiceRef<loom_ai::ports::DelegatedReviewPort> gateway, QString directory);
     void startSkill(plugin_runtime::ServiceRef<loom_ai::ports::SkillModelPort> gateway, QString token,
-                    std::function<loom_ai::skills::Projection()> activate);
+                    std::function<loom_ai::skills::Projection()> activate, QString directory);
     void startSkillRouting(plugin_runtime::ServiceRef<loom_ai::ports::SkillRoutingPort>, FrozenSkills);
     bool answer(const QString& action, bool allow);
     bool workspaceProviderRetired() const;

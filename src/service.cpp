@@ -236,8 +236,9 @@ private:
                 return Result::failure(makeError(ErrorCode::ConfigConflict, "Selected Skill revision is unavailable"));
             preset.strictText = true;
             preset.lifetime = skillModel_->lifetime;
-            preset.launch = [port = skillModel_->service, id, activate = skill->activate](Orchestration& worker) {
-                worker.startSkill(port, id, activate);
+            preset.launch = [port = skillModel_->service, id, activate = skill->activate,
+                             directory = workflowDirectory_](Orchestration& worker) {
+                worker.startSkill(port, id, activate, directory);
             };
         } else {
             return Result::failure(makeError(ErrorCode::InvalidArgument, "Unknown Agent preset"));

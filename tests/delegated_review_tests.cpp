@@ -1,9 +1,11 @@
 #include "delegated_review.hpp"
 #include "delegated_review_receipt.hpp"
 #include "service.hpp"
+#include "skills_catalog.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/preset_policies.hpp>
+#include <loom_ai/skills.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -13,6 +15,7 @@
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
@@ -31,6 +34,7 @@ using namespace std::chrono_literals;
 namespace {
 constexpr int exitAtGateway = 81;
 const auto interruptedParent = QStringLiteral("admitted-before-process-exit");
+const auto interruptedSummary = QStringLiteral("summary-before-process-exit");
 
 template<class F> void wait(F ready)
 {
@@ -125,14 +129,20 @@ struct ReviewTrace {
     std::shared_ptr<AgentReply> reply = std::make_shared<AgentReply>();
 };
 
-Task beginReview(const pr::ServiceRef<AgentPresetPort>& presets, const QString& parent,
-                 const std::shared_ptr<ReviewTrace>& trace, pr::CancellationToken token = {})
+Task beginPreset(const pr::ServiceRef<AgentPresetPort>& presets, const QString& parent, const QString& preset,
+                 const std::shared_ptr<ReviewTrace>& trace, pr::CancellationToken token = {}, QStringList materials = {})
 {
-    return presets.invoke([parent, trace, token](AgentPresetPort& port) {
-        return port.start({{parent, "private user text", {}, {}, token}, "delegated-review"},
+    return presets.invoke([parent, preset, trace, token, materials = std::move(materials)](AgentPresetPort& port) {
+        return port.start({{parent, "private user text", materials, {}, token}, preset},
             [trace](const QString& part) { trace->text += part; },
             [trace](const PublicUpdate& event) { trace->events.append(event); }, trace->reply);
     });
+}
+
+Task beginReview(const pr::ServiceRef<AgentPresetPort>& presets, const QString& parent,
+                 const std::shared_ptr<ReviewTrace>& trace, pr::CancellationToken token = {})
+{
+    return beginPreset(presets, parent, "delegated-review", trace, std::move(token));
 }
 
 void rejectedReview(const Task& task, const ReviewTrace& trace, pr::ErrorCode code)
@@ -352,15 +362,19 @@ void exitDuringReview(const QString& directory)
     });
 }
 
-void restartDuringReview(const QString& directory)
+void runUntilGatewayExit(const QString& directory, const QString& mode)
 {
     QProcess child;
-    child.start(QCoreApplication::applicationFilePath(), {"--exit-during-review", directory});
+    child.start(QCoreApplication::applicationFilePath(), {mode, directory});
     CHECK(child.waitForStarted(5000));
     CHECK(child.waitForFinished(15000));
     if (child.exitStatus() != QProcess::NormalExit || child.exitCode() != exitAtGateway)
         throw std::runtime_error("Unexpected child outcome: " + child.readAllStandardError().toStdString());
+}
 
+void restartDuringReview(const QString& directory)
+{
+    runUntilGatewayExit(directory, "--exit-during-review");
     withMountedAgent(directory, [&](auto& services, auto&, const auto& presets) {
         auto reviewer = std::make_shared<ReviewGateway>();
         auto registered = services.template stage<DelegatedReviewPort>({delegatedReviewKey}, reviewer).value();
@@ -376,6 +390,225 @@ void restartDuringReview(const QString& directory)
         CHECK(task.tryResult()->hasValue() && explicitRetry->reply->text == "reviewed" && reviewer->calls == 1);
         CHECK(savedStatus(directory, "fresh-parent-after-restart") == dg::ReceiptStatus::Completed);
         withdraw(registered);
+    });
+}
+
+struct SummarySkill {
+    QString preset, instructions;
+};
+
+SummarySkill builtinSummary()
+{
+    const auto catalog = loom_ai::skills::loadCatalog({});
+    CHECK(catalog.diagnostics.empty() && catalog.entries.size() == 1);
+    const auto& summary = catalog.entries.front().advertised;
+    CHECK(summary.id == "loom.summary" && summary.version == "1.0.0");
+    const auto instructions = QString::fromStdString(summary.instructions);
+    return {skillPresetId(QString::fromStdString(summary.id), QString::fromStdString(summary.version),
+                         QString::fromStdString(summary.activationHex), instructions), instructions};
+}
+
+bool summaryOffered(const pr::ServiceRef<AgentPresetPort>& presets, const QString& expected)
+{
+    bool found = false;
+    CHECK(presets.withService([&](AgentPresetPort& port) {
+        for (const auto& item : port.presets()) {
+            if (item.id == expected) {
+                CHECK(item.label == QStringLiteral("结构化摘要 (1.0.0)"));
+                found = true;
+            }
+        }
+    }).hasValue());
+    return found;
+}
+
+class SummaryGateway final : public SkillModelPort {
+public:
+    explicit SummaryGateway(SummarySkill frozen) : skill(std::move(frozen)) {}
+
+    SummarySkill skill;
+    QStringList parents;
+    bool exitOnSummary = false;
+    pr::Promise<void> gate;
+    pr::CancellationToken stopped;
+    Delta stream;
+    std::shared_ptr<AgentReply> heldOutput;
+
+    Task generateWithSkill(QString run, QString preset, QString instructions, pr::CancellationToken token,
+                           Delta delta, std::shared_ptr<AgentReply> reply) override
+    {
+        CHECK(QThread::currentThread() == QCoreApplication::instance()->thread());
+        CHECK(preset == skill.preset && instructions == skill.instructions && matchesSkillInstructions(preset, instructions));
+        CHECK(!instructions.contains("private user text"));
+        parents.append(run);
+        if (exitOnSummary) {
+            CHECK(run == interruptedSummary);
+            std::_Exit(exitAtGateway);
+        }
+        if (run == "held-summary") {
+            stopped = std::move(token);
+            stream = std::move(delta);
+            heldOutput = std::move(reply);
+            stream("summary start");
+            return gate.task();
+        }
+        if (run == "denied-summary")
+            return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Summary was not authorized"));
+        reply->text = "a structured summary";
+        delta(reply->text);
+        return pr::completedTask();
+    }
+};
+
+std::optional<dg::ReceiptStatus> savedSummary(const QString& directory, const QString& parent, const SummarySkill& skill)
+{
+    const auto child = dg::childIdForRole(parent, dg::Role::Summarizer, skill.preset);
+    CHECK(!child.isEmpty() && child != delegatedReviewChildId(parent));
+    return dg::ReviewReceipt::inspect(directory, parent, child, dg::Role::Summarizer, skill.preset);
+}
+
+void verifySummaryActivation(const ReviewTrace& trace, const SummarySkill& skill)
+{
+    CHECK(trace.events.size() == 2);
+    CHECK(trace.events[0].id == "agent.preset" && trace.events[0].kind == "agent_preset" && trace.events[0].text == skill.preset);
+    CHECK(trace.events[1].id == "skill.activated" && trace.events[1].kind == "skill_activated" && trace.events[1].text == skill.preset);
+}
+
+QString receiptFile(const QString& directory, const QString& parent)
+{
+    const auto digest = QCryptographicHash::hash(QByteArrayLiteral("loom.ai.delegated-review-receipt/v1/") + parent.toUtf8(),
+                                                 QCryptographicHash::Sha256).toHex();
+    return QDir(directory).filePath(QStringLiteral("delegations/%1/receipt.json").arg(QString::fromLatin1(digest)));
+}
+
+QByteArray readReceiptFile(const QString& path)
+{
+    QFile file(path);
+    CHECK(file.open(QIODevice::ReadOnly));
+    return file.readAll();
+}
+
+QByteArray seedLegacyReview(const QString& directory, const QString& parent)
+{
+    const auto path = receiptFile(directory, parent);
+    const QFileInfo fileInfo(path);
+    CHECK(QDir().mkpath(fileInfo.absolutePath()));
+    // Captured from the completed synthetic parent in the B-08.1 Agent 0.14.0 installed replay.
+    const QByteArray bytes = QByteArrayLiteral(
+        R"({"child":"31ef3dbbee6d63b94e95abcb4a796f1a0c6b85bdbfb69992a8a35f396f982e08","format":1,)"
+        R"("parent":"b9225e8593c8197b60aa2bc41a14fdd675f80ff7cd12bfccc53763662d325040","role":"reviewer",)"
+        R"("sha256":"65dbf83dfc3b84ec55e43fa7e88e709c2ae77dfced59f16e6ccfc043307284f3","status":"completed"})");
+    QFile file(path);
+    CHECK(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size());
+    return bytes;
+}
+
+void summaryControl(const QString& directory)
+{
+    const auto skill = builtinSummary();
+    const auto legacy = QStringLiteral("8bb622ce-4716-4aa9-9da0-71f990074f9a");
+    const auto legacyWire = seedLegacyReview(directory, legacy);
+    withMountedAgent(directory, [&](auto& services, auto&, const auto& presets) {
+        auto gateway = std::make_shared<SummaryGateway>(skill);
+        auto reviews = std::make_shared<ReviewGateway>();
+        auto skillPort = services.template stage<SkillModelPort>({skillModelKey}, gateway).value();
+        auto reviewPort = services.template stage<DelegatedReviewPort>({delegatedReviewKey}, reviews).value();
+        CHECK(skillPort.publish().hasValue() && reviewPort.publish().hasValue());
+        wait([&] { return summaryOffered(presets, skill.preset) && reviewOffered(presets); });
+
+        auto trace = std::make_shared<ReviewTrace>();
+        rejectedReview(beginPreset(presets, "summary-attachment", skill.preset, trace, {}, {"M"}), *trace, pr::ErrorCode::InvalidArgument);
+        CHECK(!savedSummary(directory, "summary-attachment", skill) && gateway->parents.isEmpty());
+        CHECK(savedStatus(directory, legacy) == dg::ReceiptStatus::Completed);
+        receiptError(dg::ReceiptErrorCode::Duplicate, [&] { savedSummary(directory, legacy, skill); });
+        trace = std::make_shared<ReviewTrace>();
+        rejectedReview(beginReview(presets, legacy, trace), *trace, pr::ErrorCode::ConfigConflict);
+        trace = std::make_shared<ReviewTrace>();
+        rejectedReview(beginPreset(presets, legacy, skill.preset, trace), *trace, pr::ErrorCode::ConfigConflict);
+        CHECK(gateway->parents.isEmpty() && reviews->calls == 0 && readReceiptFile(receiptFile(directory, legacy)) == legacyWire);
+        verifyNoChildActivity(*trace);
+
+        pr::CancellationSource cancel;
+        auto held = std::make_shared<ReviewTrace>();
+        const auto running = beginPreset(presets, "held-summary", skill.preset, held, cancel.token());
+        wait([&] { return held->text == "summary start"; });
+        verifySummaryActivation(*held, skill);
+        CHECK(!running.isReady() && gateway->parents == QStringList{"held-summary"});
+        auto duplicate = std::make_shared<ReviewTrace>();
+        rejectedReview(beginPreset(presets, "held-summary", skill.preset, duplicate), *duplicate, pr::ErrorCode::ConfigConflict);
+        cancel.requestCancel();
+        wait([&] { return gateway->stopped.isCancellationRequested(); });
+        auto other = std::make_shared<ReviewTrace>();
+        const auto independent = beginPreset(presets, "independent-summary", skill.preset, other);
+        wait([&] { return independent.isReady(); });
+        CHECK(independent.tryResult()->hasValue() && other->text == "a structured summary" &&
+              other->reply->text == other->text && other->reply->references.isEmpty());
+        verifySummaryActivation(*other, skill);
+        CHECK((gateway->parents == QStringList{"held-summary", "independent-summary"}));
+        CHECK(savedSummary(directory, "independent-summary", skill) == dg::ReceiptStatus::Completed);
+        receiptError(dg::ReceiptErrorCode::Busy, [&] { savedSummary(directory, "held-summary", skill); });
+        gateway->stream("late summary");
+        gateway->stream = {};
+        gateway->heldOutput->text = "late summary";
+        gateway->heldOutput.reset();
+        CHECK(!running.isReady() && held->text == "summary start");
+        gateway->gate.resolve();
+        rejectedReview(running, *held, pr::ErrorCode::OperationCancelled);
+        CHECK(savedSummary(directory, "held-summary", skill) == dg::ReceiptStatus::Cancelled);
+
+        trace = std::make_shared<ReviewTrace>();
+        rejectedReview(beginPreset(presets, "denied-summary", skill.preset, trace), *trace, pr::ErrorCode::ConfigConflict);
+        CHECK(savedSummary(directory, "denied-summary", skill) == dg::ReceiptStatus::Failed);
+        trace = std::make_shared<ReviewTrace>();
+        rejectedReview(beginPreset(presets, "independent-summary", skill.preset, trace), *trace, pr::ErrorCode::ConfigConflict);
+        trace = std::make_shared<ReviewTrace>();
+        rejectedReview(beginReview(presets, "independent-summary", trace), *trace, pr::ErrorCode::ConfigConflict);
+        CHECK(gateway->parents.size() == 3 && reviews->calls == 0);
+        verifyNoChildActivity(*trace);
+        const auto summaryReceipt = readReceiptFile(receiptFile(directory, "independent-summary"));
+        CHECK(QJsonDocument::fromJson(summaryReceipt).object().value("role").toString() == "summarizer");
+        CHECK(!summaryReceipt.contains(skill.preset.toUtf8()) && !summaryReceipt.contains(skill.instructions.toUtf8()) &&
+              !summaryReceipt.contains("private user text") && !summaryReceipt.contains("a structured summary"));
+        withdraw(reviewPort);
+        withdraw(skillPort);
+    });
+}
+
+void exitDuringSummary(const QString& directory)
+{
+    const auto skill = builtinSummary();
+    withMountedAgent(directory, [&](auto& services, auto&, const auto& presets) {
+        auto gateway = std::make_shared<SummaryGateway>(skill);
+        gateway->exitOnSummary = true;
+        auto registration = services.template stage<SkillModelPort>({skillModelKey}, gateway).value();
+        CHECK(registration.publish().hasValue());
+        wait([&] { return summaryOffered(presets, skill.preset); });
+        const auto interrupted = beginPreset(presets, interruptedSummary, skill.preset, std::make_shared<ReviewTrace>());
+        wait([&] { return interrupted.isReady(); });
+        throw std::runtime_error("Expected process exit during active summary request");
+    });
+}
+
+void restartDuringSummary(const QString& directory)
+{
+    runUntilGatewayExit(directory, "--exit-during-summary");
+    const auto skill = builtinSummary();
+    withMountedAgent(directory, [&](auto& services, auto&, const auto& presets) {
+        auto gateway = std::make_shared<SummaryGateway>(skill);
+        auto registration = services.template stage<SkillModelPort>({skillModelKey}, gateway).value();
+        CHECK(registration.publish().hasValue());
+        wait([&] { return summaryOffered(presets, skill.preset); });
+        auto original = std::make_shared<ReviewTrace>();
+        rejectedReview(beginPreset(presets, interruptedSummary, skill.preset, original), *original, pr::ErrorCode::ConfigConflict);
+        CHECK(gateway->parents.isEmpty() && savedSummary(directory, interruptedSummary, skill) == dg::ReceiptStatus::Interrupted);
+        verifyNoChildActivity(*original);
+        auto fresh = std::make_shared<ReviewTrace>();
+        const auto other = beginPreset(presets, "fresh-summary", skill.preset, fresh);
+        wait([&] { return other.isReady(); });
+        CHECK(other.tryResult()->hasValue() && fresh->reply->text == "a structured summary" &&
+              gateway->parents == QStringList{"fresh-summary"} && savedSummary(directory, "fresh-summary", skill) == dg::ReceiptStatus::Completed);
+        verifySummaryActivation(*fresh, skill);
+        withdraw(registration);
     });
 }
 
@@ -431,8 +664,18 @@ int main(int argc, char** argv)
             exitDuringReview(args.at(2));
             return 1;
         }
+        if (args.value(1) == "--exit-during-summary") {
+            CHECK(args.size() == 3);
+            exitDuringSummary(args.at(2));
+            return 1;
+        }
         QTemporaryDir mounted, restart, receipts;
         CHECK(mounted.isValid() && restart.isValid() && receipts.isValid());
+        if (args.value(1) == "--delegated-summary") {
+            summaryControl(mounted.path());
+            restartDuringSummary(restart.path());
+            return 0;
+        }
         receiptFailures(receipts.path());
         mountedService(mounted.path());
         childThreadLifetime();
