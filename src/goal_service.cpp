@@ -16,9 +16,11 @@ bool validRound(const GoalRoundId& round)
 }
 
 bool validRound(const GoalControlScope& scope) { return validGoalControlScope(scope); }
+bool validRound(const GoalWorkspaceSearchRequest& request) { return validGoalWorkspaceSearchRequest(request); }
 
 const QString& runId(const GoalRoundId& round) { return round.runId; }
 const QString& runId(const GoalControlScope& scope) { return scope.round.runId; }
+const QString& runId(const GoalWorkspaceSearchRequest& request) { return runId(request.scope); }
 
 template<class RoundPort, class ModelPort, class Identity, class Reply, class Worker>
 class GoalRounds final : public RoundPort {
@@ -147,4 +149,11 @@ plugin_runtime::Runtime goalControlRuntime()
 {
     return goalRuntime<GoalControlRoundPort, GoalControlModelPort, GoalControlScope, GoalControlRoundResult,
                        GoalControlOrchestration>(goalControlModelKey, goalControlRoundKey, "agent.goal-control");
+}
+
+plugin_runtime::Runtime goalWorkspaceSearchRuntime()
+{
+    return goalRuntime<GoalWorkspaceSearchRoundPort, GoalWorkspaceSearchModelPort, GoalWorkspaceSearchRequest,
+                       GoalWorkspaceSearchRoundResult, GoalWorkspaceSearchOrchestration>(
+        goalWorkspaceSearchModelKey, goalWorkspaceSearchRoundKey, "agent.goal-workspace-search");
 }

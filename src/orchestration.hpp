@@ -5,6 +5,7 @@
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/goal_control.hpp>
+#include <loom_ai/goal_workspace_search.hpp>
 #include <loom_ai/reminder_proposal.hpp>
 #include <loom_ai/skills.hpp>
 #include <loom_ai/skill_routing.hpp>
@@ -82,6 +83,19 @@ public:
     ~GoalControlOrchestration();
     void start(plugin_runtime::ServiceRef<loom_ai::ports::GoalControlModelPort> gateway);
     std::optional<plugin_runtime::Result<loom_ai::ports::GoalControlRoundResult>> poll();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+class GoalWorkspaceSearchOrchestration {
+public:
+    GoalWorkspaceSearchOrchestration(loom_ai::ports::GoalWorkspaceSearchRequest request,
+                                     plugin_runtime::CancellationToken cancel, std::function<bool()> cancelled);
+    ~GoalWorkspaceSearchOrchestration();
+    void start(plugin_runtime::ServiceRef<loom_ai::ports::GoalWorkspaceSearchModelPort> gateway);
+    std::optional<plugin_runtime::Result<loom_ai::ports::GoalWorkspaceSearchRoundResult>> poll();
 
 private:
     struct State;
