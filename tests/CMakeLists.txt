@@ -75,3 +75,8 @@ foreach(mode IN ITEMS parallel parent-cancel gateway-retirement agent-retirement
     add_test(NAME loom_ai.team_text_${mode} COMMAND loom_ai_team_text_tests ${mode})
     set_tests_properties(loom_ai.team_text_${mode} PROPERTIES TIMEOUT 45)
 endforeach()
+
+add_executable(loom_ai_team_text_board_receipt_tests team_text_board_receipt_tests.cpp)
+target_link_libraries(loom_ai_team_text_board_receipt_tests PRIVATE loom_ai_agent_service loom_ai_agent_engine PluginRuntime::Qt)
+add_test(NAME loom_ai.team_text_board_receipt COMMAND loom_ai_team_text_board_receipt_tests)
+set_tests_properties(loom_ai.team_text_board_receipt PROPERTIES TIMEOUT 30)

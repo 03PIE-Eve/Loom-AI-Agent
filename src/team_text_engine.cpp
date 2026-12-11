@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -51,20 +52,59 @@ bool relevant(ma::team_event_type event)
         event == ma::team_event_type::task_timed_out || event == ma::team_event_type::task_blocked;
 }
 
+delegation::Member memberForRole(TeamTextRole role)
+{
+    switch (role) {
+    case TeamTextRole::Reviewer: return delegation::describe(delegation::Role::Reviewer);
+    case TeamTextRole::Summarizer: return delegation::describe(delegation::Role::Summarizer);
+    }
+    protocolError("Invalid team board role");
+}
+
+Assignment assignmentForRole(const TeamTextIdentity& identity, TeamTextRole role, const QString& generation)
+{
+    const auto member = memberForRole(role);
+    return {{identity, role, teamTextChildId(identity, role)}, QString::fromLatin1(member.id),
+        QString::fromLatin1(member.capability), generation};
+}
+
+using Metadata = std::map<std::string, std::string>;
+
+Metadata assignmentMetadata(const Assignment& assignment)
+{
+    return {{"child", assignment.child.childId.toStdString()},
+        {"role", teamTextRoleId(assignment.child.role).toStdString()},
+        {"member", assignment.memberId.toStdString()}, {"capability", assignment.capability.toStdString()},
+        {"generation", assignment.generation.toStdString()}};
+}
+
 struct ChildWork {
-    ChildWork(const TeamTextIdentity& parent, TeamTextRole role, delegation::Role memberRole)
-        : child{parent, role, teamTextChildId(parent, role)}, childId(child.childId.toStdString()),
-          member(delegation::describe(memberRole)), skills{member.capability} {}
+    explicit ChildWork(const Assignment& expected)
+        : assignment(expected), childId(assignment.child.childId.toStdString()),
+          boardKey("loom.team-text.assignment.v1/" + childId), member(memberForRole(assignment.child.role)),
+          skills{member.capability}, metadata(assignmentMetadata(assignment)) {}
 
     ma::agent_task_request request(const std::string& session) const
     {
         return {.id = childId, .session_id = session, .input = childId,
-            .required_skills = skills, .preferred_agent = member.id};
+            .required_skills = skills, .preferred_agent = member.id, .metadata = metadata};
     }
 
-    void observe(const ma::team_event& event, const std::string& session, const Hooks& hooks)
+    bool assigned(const ma::team_session& session, const ma::agent_registry& registry) const
     {
-        if (event.session_id != session || event.agent_id != member.id)
+        const auto recorded = session.get(boardKey);
+        const auto selected = registry.find(member.id);
+        return recorded && *recorded == nlohmann::json(metadata) && selected &&
+            selected->descriptor.id == member.id && selected->descriptor.role == metadata.at("role") &&
+            selected->descriptor.skills.size() == 1 && selected->descriptor.skills.front().id == member.capability &&
+            selected->descriptor.metadata == metadata;
+    }
+
+    void observe(const ma::team_event& event, const ma::team_session& session, const ma::agent_registry& registry,
+                 const Hooks& hooks)
+    {
+        if (event.session_id != session.id() || event.agent_id != member.id || event.metadata != metadata ||
+            !assigned(session, registry))
             protocolError("Wuwe reported a foreign team member event");
         const bool starting = event.type == ma::team_event_type::task_started;
         {
@@ -75,7 +115,7 @@ struct ChildWork {
             else endEvent = event.type;
         }
         if (starting && !hooks.cancelled()) {
-            hooks.started(child);
+            hooks.started(assignment);
             std::lock_guard lock(mutex);
             readyForModel = true;
         }
@@ -95,10 +135,12 @@ struct ChildWork {
         if (!failure) failure = std::move(error);
     }
 
-    const TeamTextChild child;
+    const Assignment assignment;
     const std::string childId;
+    const std::string boardKey;
     const delegation::Member member;
     const std::vector<std::string> skills;
+    const Metadata metadata;
     mutable std::mutex mutex;
     bool sawStart = false;
     bool readyForModel = false;
@@ -106,32 +148,34 @@ struct ChildWork {
     std::optional<TeamTextRoleResult> outcome;
     std::exception_ptr failure;
     // Destroy this first so no native thread can outlive the member state.
-    DetachedWorker nativeWorker;
+    std::optional<DetachedWorker> nativeWorker{std::in_place};
 };
 
-ma::agent_task_result execute(ChildWork& work, const std::string& session,
+ma::agent_task_result execute(ChildWork& work, const std::shared_ptr<ma::team_session>& session, const ma::agent_registry& registry,
                              const ma::agent_task_request& request, const ma::agent_execution_context& context,
                              const std::atomic<bool>& unexpectedEvent, const Hooks& hooks)
 {
     try {
-        if (!work.nativeWorker.retainCurrent()) throw std::runtime_error("Cannot retain team member worker");
+        if (!work.nativeWorker->retainCurrent()) throw std::runtime_error("Cannot retain team member worker");
         const bool prepared = work.prepared();
-        if (unexpectedEvent.load() || request.id != work.childId || request.session_id != session ||
+        if (unexpectedEvent.load() || request.id != work.childId || request.session_id != session->id() ||
             request.input != work.childId || !request.messages.empty() || request.required_skills != work.skills ||
-            request.preferred_agent != work.member.id || !context.session || context.session->id() != session)
+            request.preferred_agent != work.member.id || request.metadata != work.metadata || context.session != session ||
+            !work.assigned(*session, registry))
             protocolError("Wuwe dispatched a foreign team member request");
 
-        TeamTextRoleResult outcome{work.child, TeamTextRoleStatus::Cancelled, TeamTextRoleError::None, {}};
+        const auto& child = work.assignment.child;
+        TeamTextRoleResult outcome{child, TeamTextRoleStatus::Cancelled, TeamTextRoleError::None, {}};
         if (!hooks.cancelled()) {
             if (!prepared) protocolError("Team member has no persisted start");
-            outcome = hooks.generate(work.child);
+            outcome = hooks.generate(child);
         }
-        if (!sameTeamTextChild(outcome.child, work.child) || !team_text_detail::validRoleOutcome(outcome))
+        if (!sameTeamTextChild(outcome.child, child) || !team_text_detail::validRoleOutcome(outcome))
             protocolError("Team gateway returned an invalid role outcome");
 
         // The bridge has already settled transport. Retain a valid earlier
         // outcome even if the other role or the parent is cancelled later.
-        hooks.finished(outcome);
+        hooks.finished(work.assignment, outcome);
         const auto status = nativeStatus(outcome.status);
         {
             std::lock_guard lock(work.mutex);
@@ -145,28 +189,43 @@ ma::agent_task_result execute(ChildWork& work, const std::string& session,
     }
 }
 
-TeamTextRoleResult terminalResult(ChildWork& work, const ma::agent_task_result& result, const std::string& session)
+TeamTextRoleResult terminalResult(ChildWork& work, const ma::agent_task_result& result, const ma::team_session_snapshot& board)
 {
     std::lock_guard lock(work.mutex);
     if (work.failure) std::rethrow_exception(work.failure);
+    const auto task = board.tasks.find(work.childId);
+    const auto assigned = board.shared_state.find(work.boardKey);
     if (!work.outcome || !work.endEvent || result.detached || result.task_id != work.childId ||
-        result.session_id != session || result.agent_id != work.member.id ||
-        result.status != nativeStatus(work.outcome->status) || *work.endEvent != terminalEvent(work.outcome->status))
+        result.session_id != board.id || result.agent_id != work.member.id || result.status != nativeStatus(work.outcome->status) ||
+        *work.endEvent != terminalEvent(work.outcome->status) || task == board.tasks.end() || task->second != result.status ||
+        assigned == board.shared_state.end() || assigned->second != nlohmann::json(work.metadata))
         protocolError("Wuwe did not settle the expected team member");
     return std::move(*work.outcome);
 }
 
 } // namespace
 
-ports::TeamTextResult run(const ports::TeamTextIdentity& identity, const Hooks& hooks)
+Assignments makeAssignments(const ports::TeamTextIdentity& identity, const QString& generation)
 {
-    if (!validTeamTextIdentity(identity) || !hooks.cancelled || !hooks.started || !hooks.generate || !hooks.finished)
-        protocolError("Invalid team execution scope or callbacks");
-    const auto session = identity.owner.runId.toStdString();
+    if (!validTeamTextIdentity(identity) || !validGeneration(generation))
+        protocolError("Invalid team board scope or service generation");
+    return {assignmentForRole(identity, TeamTextRole::Reviewer, generation),
+        assignmentForRole(identity, TeamTextRole::Summarizer, generation)};
+}
+
+ports::TeamTextResult run(const ports::TeamTextIdentity& identity, const Assignments& assignments, const Hooks& hooks)
+{
+    const auto expected = makeAssignments(identity, assignments[0].generation);
+    if (!sameAssignment(assignments[0], expected[0]) || !sameAssignment(assignments[1], expected[1]) ||
+        !hooks.cancelled || !hooks.started || !hooks.generate || !hooks.finished)
+        protocolError("Invalid team assignments or callbacks");
+    const auto sessionId = identity.owner.runId.toStdString();
+    const Metadata boardMetadata{{"definition", identity.definitionId.toStdString()},
+        {"generation", assignments[0].generation.toStdString()}};
     std::atomic<bool> unexpectedEvent{false};
-    std::array<ChildWork, 2> children{
-        ChildWork(identity, TeamTextRole::Reviewer, delegation::Role::Reviewer),
-        ChildWork(identity, TeamTextRole::Summarizer, delegation::Role::Summarizer)};
+    std::shared_ptr<ma::team_session> session;
+    std::shared_ptr<ma::agent_registry> registry;
+    std::array<ChildWork, 2> children{ChildWork(assignments[0]), ChildWork(assignments[1])};
 
     ma::team_runtime_options options;
     options.max_parallel_tasks = children.size();
@@ -175,41 +234,50 @@ ports::TeamTextResult run(const ports::TeamTextIdentity& identity, const Hooks& 
         const auto found = std::find_if(children.begin(), children.end(), [&](const ChildWork& work) {
             return work.childId == event.task_id;
         });
-        if (found == children.end()) {
+        if (found == children.end() || !session || !registry) {
             unexpectedEvent.store(true);
             return;
         }
         try {
-            found->observe(event, session, hooks);
+            found->observe(event, *session, *registry, hooks);
         } catch (...) {
             found->fail(std::current_exception());
         }
     };
 
     ma::team_runtime team(std::move(options));
+    registry = team.registry();
+    session = team.create_session(sessionId, boardMetadata);
     std::vector<ma::agent_task_request> requests;
     requests.reserve(children.size());
     for (auto& child : children) {
+        // Record assignments without claiming Wuwe's tasks in advance.
+        session->set(child.boardKey, nlohmann::json(child.metadata));
         ma::agent_descriptor descriptor;
         descriptor.id = child.member.id;
         descriptor.name = child.member.name;
+        descriptor.role = child.metadata.at("role");
         descriptor.skills.push_back({.id = child.member.capability, .name = child.member.capability});
-        team.registry()->add(std::move(descriptor), std::make_shared<ma::function_agent_executor>(
+        descriptor.metadata = child.metadata;
+        registry->add(std::move(descriptor), std::make_shared<ma::function_agent_executor>(
             [&, work = &child](const ma::agent_task_request& request, const ma::agent_execution_context& context) {
-                return execute(*work, session, request, context, unexpectedEvent, hooks);
+                return execute(*work, session, *registry, request, context, unexpectedEvent, hooks);
             }));
-        requests.push_back(child.request(session));
+        requests.push_back(child.request(sessionId));
     }
 
     // Cancellation goes through the owner call tokens. A Wuwe stop token or
     // timeout can return while an admitted executor is still using its bridge.
     const auto native = team.run_parallel(std::move(requests));
-    if (unexpectedEvent.load() || native.size() != children.size())
+    for (auto& child : children) child.nativeWorker.reset();
+    const auto board = session->snapshot();
+    if (unexpectedEvent.load() || native.size() != children.size() || board.id != sessionId ||
+        board.metadata != boardMetadata || board.tasks.size() != children.size() || board.shared_state.size() != children.size())
         protocolError("Wuwe returned an invalid team result");
 
     TeamTextResult result{identity, {}};
     for (std::size_t index = 0; index < children.size(); ++index)
-        result.roles.append(terminalResult(children[index], native[index], session));
+        result.roles.append(terminalResult(children[index], native[index], board));
     if (!validTeamTextResult(identity, result)) protocolError("Invalid completed team result");
     return result;
 }

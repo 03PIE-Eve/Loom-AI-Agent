@@ -23,6 +23,7 @@
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QUuid>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -100,19 +101,45 @@ QString receiptPath(const QString& directory, const QString& run)
     return QDir(directory).filePath("delegations/" + QString::fromLatin1(parent) + "/receipt.json");
 }
 
-QByteArray seedLegacyReceipt(const QString& directory, const QString& run)
+QString ownerDigest(const TeamTextIdentity& parent)
 {
-    const auto path = receiptPath(directory, run);
-    const QFileInfo file(path);
-    CHECK(QDir().mkpath(file.absolutePath()));
-    const auto parent = QFileInfo(file.absolutePath()).fileName();
-    QJsonObject record{{"format", 1}, {"parent", parent}, {"child", delegatedReviewChildId(run)},
-                       {"role", "reviewer"}, {"status", "completed"}};
+    const auto& owner = parent.owner;
+    const QJsonArray identity{"loom.ai.team-text-receipt-owner/v2", owner.historyId, owner.conversationId,
+        owner.workspaceId, owner.taskId, owner.runId, parent.definitionId, parent.summarySkillToken,
+        QString::fromLatin1(parent.inputSha256), QString::fromLatin1(parent.modelBindingSha256)};
+    return QString::fromLatin1(sha256(QJsonDocument(identity).toJson(QJsonDocument::Compact)));
+}
+
+QJsonObject savedChild(const TeamTextIdentity& parent, Role role, const QString& status)
+{
+    return {{"role", teamTextRoleId(role)}, {"child", teamTextChildId(parent, role)}, {"status", status}};
+}
+
+QByteArray writeFixtureReceipt(const QString& path, QJsonObject record)
+{
+    CHECK(QDir().mkpath(QFileInfo(path).absolutePath()));
     record.insert("sha256", QString::fromLatin1(sha256(QJsonDocument(record).toJson(QJsonDocument::Compact))));
     const auto bytes = QJsonDocument(record).toJson(QJsonDocument::Compact);
     QFile output(path);
     CHECK(output.open(QIODevice::WriteOnly) && output.write(bytes) == bytes.size() && output.flush());
     return bytes;
+}
+
+QByteArray seedLegacyReceipt(const QString& directory, const QString& run)
+{
+    const auto path = receiptPath(directory, run);
+    const QFileInfo file(path);
+    const auto parent = QFileInfo(file.absolutePath()).fileName();
+    return writeFixtureReceipt(path, {{"format", 1}, {"parent", parent}, {"child", delegatedReviewChildId(run)},
+                                     {"role", "reviewer"}, {"status", "completed"}});
+}
+
+QByteArray seedTeamV2(const QString& directory, const TeamTextIdentity& parent, const std::array<QString, 2>& states)
+{
+    const auto path = receiptPath(directory, parent.owner.runId);
+    const auto parentDigest = QFileInfo(QFileInfo(path).path()).fileName();
+    return writeFixtureReceipt(path, {{"format", 2}, {"parent", parentDigest}, {"identity", ownerDigest(parent)},
+        {"children", QJsonArray{savedChild(parent, Role::Reviewer, states[0]), savedChild(parent, Role::Summarizer, states[1])}}});
 }
 
 QByteArray readReceipt(const QString& directory, const QString& run)
@@ -128,31 +155,57 @@ QString roleStatus(const QString& directory, const TeamTextIdentity& parent, Rol
     return children.at(static_cast<int>(index(role))).toObject().value("status").toString();
 }
 
-QByteArray verifyReceipt(const QString& directory, const TeamTextIdentity& parent, const std::array<QString, 2>& states)
+QByteArray verifyReceipt(const QString& directory, const TeamTextIdentity& parent, const std::array<QString, 2>& states,
+                        const std::array<QString, 2>& errors = {QStringLiteral("none"), QStringLiteral("none")}, int format = 3)
 {
     const auto bytes = readReceipt(directory, parent.owner.runId);
     const auto stored = QJsonDocument::fromJson(bytes).object();
     const auto parentDigest = QFileInfo(QFileInfo(receiptPath(directory, parent.owner.runId)).path()).fileName();
-    CHECK(stored.size() == 5 && stored.value("format").toInt() == 2 && stored.value("parent").toString() == parentDigest);
-    const auto& owner = parent.owner;
-    const QJsonArray identity{"loom.ai.team-text-receipt-owner/v2", owner.historyId, owner.conversationId,
-        owner.workspaceId, owner.taskId, owner.runId, parent.definitionId, parent.summarySkillToken,
-        QString::fromLatin1(parent.inputSha256), QString::fromLatin1(parent.modelBindingSha256)};
-    CHECK(stored.value("identity").toString().toLatin1() == sha256(QJsonDocument(identity).toJson(QJsonDocument::Compact)));
-    CHECK(stored.value("children").toArray().size() == 2);
+    CHECK(stored.size() == 5 && stored.value("format").toInt() == format && stored.value("parent").toString() == parentDigest);
+    CHECK(stored.value("identity").toString() == ownerDigest(parent));
+    const auto children = stored.value("children").toArray();
+    CHECK(children.size() == 2);
+    const auto generation = children.at(0).toObject().value("generation").toString();
+    const QUuid generationId(generation);
+    if (format == 3) CHECK(!generationId.isNull() && generationId.toString(QUuid::WithoutBraces) == generation);
     auto canonical = stored;
     const auto checksum = canonical.take("sha256").toString().toLatin1();
     CHECK(checksum == sha256(QJsonDocument(canonical).toJson(QJsonDocument::Compact)));
     QJsonArray expected;
     for (auto role : roles) {
-        expected.append(QJsonObject{{"role", teamTextRoleId(role)}, {"child", teamTextChildId(parent, role)},
-                                    {"status", states.at(index(role))}});
+        const auto status = states.at(index(role));
+        auto child = savedChild(parent, role, status);
+        if (format == 3) {
+            const auto member = teamTextRoleId(role);
+            const auto capability = role == Role::Reviewer ? QStringLiteral("text-review") : QStringLiteral("text-summary");
+            const auto childId = child.value("child").toString();
+            const auto& error = errors.at(index(role));
+            QString outcome;
+            if (status == "completed" || status == "failed" || status == "cancelled") {
+                const auto text = status != "completed" ? QString{} : role == Role::Reviewer ? reviewText : summaryText;
+                const QJsonArray terminal{"loom.ai.team-text-board-outcome/v3", member, childId, member, capability,
+                    generation, status, error, text};
+                outcome = QString::fromLatin1(sha256(QJsonDocument(terminal).toJson(QJsonDocument::Compact)));
+            }
+            child.insert("member", member);
+            child.insert("capability", capability);
+            child.insert("generation", generation);
+            child.insert("error", error);
+            child.insert("outcome_sha256", outcome);
+        }
+        expected.append(child);
     }
-    CHECK(stored.value("children").toArray() == expected);
+    CHECK(children == expected);
     CHECK(!bytes.contains(parent.owner.runId.toUtf8()) && !bytes.contains(parent.owner.workspaceId.toUtf8()) &&
           !bytes.contains(parent.summarySkillToken.toUtf8()) && !bytes.contains(currentText.toUtf8()) &&
           !bytes.contains(reviewText.toUtf8()) && !bytes.contains(summaryText.toUtf8()));
     return bytes;
+}
+
+QString savedGeneration(const QByteArray& receipt)
+{
+    const auto children = QJsonDocument::fromJson(receipt).object().value("children").toArray();
+    return children.at(0).toObject().value("generation").toString();
 }
 
 class ModelGate final : public TeamTextModelPort {
@@ -273,7 +326,7 @@ template<class Cases> void withAgent(const QString& directory, const QString& mo
     CHECK(service.withService([&](TeamTextPort& port) { definition = port.definition(); }).hasValue());
     CHECK(definition && validTeamTextDefinition(*definition));
     try {
-        cases(instance, service, *model, gateway, *definition);
+        cases(instance, services, service, *model, gateway, *definition);
     } catch (...) {
         model->discardPending();
         const auto closed = kernel.close();
@@ -306,7 +359,7 @@ void beginBoth(ModelGate& model, const Task& parent)
 
 void parallelProtocol(const QString& directory, const QString& module)
 {
-    withAgent(directory, module, [&](auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
+    withAgent(directory, module, [&](auto&, auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
         const auto scope = identity(definition, "parallel-normal-2601");
         model.admit(scope);
         auto output = std::make_shared<TeamTextResult>();
@@ -349,7 +402,8 @@ void parallelProtocol(const QString& directory, const QString& module)
             verifyRole(*result, Role::Reviewer, Status::Failed,
                        finish == ModelGate::Finish::ModelFailed ? Error::ModelFailed : Error::InvalidReply);
             verifyRole(*result, Role::Summarizer, Status::Completed, Error::None, summaryText);
-            CHECK(!verifyReceipt(directory, parent, {"failed", "completed"}).contains("PRIVATE_MODEL_FAILURE_2601"));
+            const auto error = finish == ModelGate::Finish::ModelFailed ? QStringLiteral("model_failed") : QStringLiteral("invalid_reply");
+            CHECK(!verifyReceipt(directory, parent, {"failed", "completed"}, {error, "none"}).contains("PRIVATE_MODEL_FAILURE_2601"));
         }
         CHECK(model.calls == 6);
     });
@@ -374,7 +428,7 @@ void verifyDrain(const QString& directory, const TeamTextIdentity& scope, ModelG
 
 void parentCancel(const QString& directory, const QString& module)
 {
-    withAgent(directory, module, [&](auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
+    withAgent(directory, module, [&](auto&, auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
         const auto scope = identity(definition, "cancel-parent-2601");
         model.admit(scope);
         auto output = std::make_shared<TeamTextResult>();
@@ -410,7 +464,8 @@ void parentCancel(const QString& directory, const QString& module)
 
 void retirement(const QString& directory, const QString& module, bool stopAgent)
 {
-    withAgent(directory, module, [&](auto& instance, const auto& service, ModelGate& model, auto& gateway, const TeamTextDefinition& definition) {
+    withAgent(directory, module, [&](auto& instance, auto& services, const auto& service, ModelGate& model, auto& gateway,
+                                     const TeamTextDefinition& definition) {
         const auto scope = identity(definition, "retire-2601");
         model.admit(scope);
         auto output = std::make_shared<TeamTextResult>();
@@ -430,13 +485,46 @@ void retirement(const QString& directory, const QString& module, bool stopAgent)
         }
         rejected(start(service, identity(definition, "new-after-retirement"), std::make_shared<TeamTextResult>()));
         CHECK(model.calls == 2);
+        if (stopAgent) return;
+
+        const auto retiredReceipt = verifyReceipt(directory, scope, {"cancelled", "cancelled"});
+        waitFor([&] { return !services.template find<TeamTextPort>({teamTextKey}).hasValue(); });
+        auto replacement = std::make_shared<ModelGate>();
+        auto replacementGateway = checked(services.template stage<TeamTextModelPort>({teamTextModelKey}, replacement));
+        CHECK(replacementGateway.publish().hasValue());
+        waitFor([&] { return services.template find<TeamTextPort>({teamTextKey}).hasValue(); });
+        try {
+            const auto remounted = checked(services.template find<TeamTextPort>({teamTextKey}));
+            auto ignored = std::make_shared<TeamTextResult>();
+            rejected(start(remounted, scope, ignored), pr::ErrorCode::ConfigConflict);
+            CHECK(ignored->roles.isEmpty() && replacement->calls == 0 && readReceipt(directory, scope.owner.runId) == retiredReceipt);
+
+            const auto fresh = identity(definition, "new-provider-generation-2601");
+            replacement->admit(fresh);
+            auto result = std::make_shared<TeamTextResult>();
+            const auto freshRun = start(remounted, fresh, result);
+            beginBoth(*replacement, freshRun);
+            const auto whileRunning = verifyReceipt(directory, fresh, {"started", "started"});
+            CHECK(savedGeneration(whileRunning) != savedGeneration(retiredReceipt));
+            for (auto role : roles) replacement->finish(role);
+            succeeded(freshRun);
+            CHECK(validTeamTextResult(fresh, *result) && replacement->calls == 2 && model.calls == 2);
+            CHECK(savedGeneration(verifyReceipt(directory, fresh, {"completed", "completed"})) == savedGeneration(whileRunning));
+            CHECK(readReceipt(directory, scope.owner.runId) == retiredReceipt);
+        } catch (...) {
+            replacement->discardPending();
+            throw;
+        }
+        CHECK(replacementGateway.retire().hasValue());
+        succeeded(replacementGateway.whenUnused());
+        CHECK(replacementGateway.release().hasValue());
     });
 }
 
 void coldStorage(const QString& directory, const QString& module)
 {
     QByteArray original;
-    withAgent(directory, module, [&](auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
+    withAgent(directory, module, [&](auto&, auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
         const auto scope = identity(definition, "cold-2601");
         model.admit(scope);
         const auto run = start(service, scope, std::make_shared<TeamTextResult>());
@@ -446,7 +534,7 @@ void coldStorage(const QString& directory, const QString& module)
         original = verifyReceipt(directory, scope, {"completed", "completed"});
     });
 
-    withAgent(directory, module, [&](auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
+    withAgent(directory, module, [&](auto&, auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
         const auto scope = identity(definition, "cold-2601");
         auto output = std::make_shared<TeamTextResult>();
         rejected(start(service, identity(definition, scope.owner.runId, "foreign-history"), output), pr::ErrorCode::ConfigConflict);
@@ -467,12 +555,26 @@ void coldStorage(const QString& directory, const QString& module)
         const auto legacyBytes = seedLegacyReceipt(directory, legacy.owner.runId);
         rejected(start(service, legacy, output), pr::ErrorCode::ConfigConflict);
         CHECK(readReceipt(directory, legacy.owner.runId) == legacyBytes && model.calls == 0);
+
+        const auto v2Completed = identity(definition, "v2-team-completed-2601");
+        const auto v2CompletedBytes = seedTeamV2(directory, v2Completed, {"completed", "completed"});
+        rejected(start(service, v2Completed, output), pr::ErrorCode::ConfigConflict);
+        CHECK(readReceipt(directory, v2Completed.owner.runId) == v2CompletedBytes && model.calls == 0);
+
+        const auto v2Partial = identity(definition, "v2-team-partial-2601");
+        const auto v2PartialBytes = seedTeamV2(directory, v2Partial, {"started", "completed"});
+        rejected(start(service, identity(definition, v2Partial.owner.runId, "foreign-history"), output), pr::ErrorCode::ConfigConflict);
+        CHECK(readReceipt(directory, v2Partial.owner.runId) == v2PartialBytes && model.calls == 0);
+        rejected(start(service, v2Partial, output), pr::ErrorCode::ConfigConflict);
+        const auto v2Recovered = verifyReceipt(directory, v2Partial, {"interrupted", "completed"}, {}, 2);
+        rejected(start(service, v2Partial, output), pr::ErrorCode::ConfigConflict);
+        CHECK(readReceipt(directory, v2Partial.owner.runId) == v2Recovered && model.calls == 0);
     });
 }
 
 void exitWithPartialReceipt(const QString& directory, const QString& module)
 {
-    withAgent(directory, module, [&](auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
+    withAgent(directory, module, [&](auto&, auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
         const auto scope = identity(definition, "crash-2601");
         model.admit(scope);
         const auto pending = start(service, scope, std::make_shared<TeamTextResult>());
@@ -494,7 +596,7 @@ void crashRecovery(const QString& directory, const QString& module)
     CHECK(child.waitForStarted(5000) && child.waitForFinished(15000));
     if (child.exitStatus() != QProcess::NormalExit || child.exitCode() != crashStatus)
         throw std::runtime_error("Partial-receipt process did not reach interruption: " + child.readAllStandardError().toStdString());
-    withAgent(directory, module, [&](auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
+    withAgent(directory, module, [&](auto&, auto&, const auto& service, ModelGate& model, auto&, const TeamTextDefinition& definition) {
         const auto scope = identity(definition, "crash-2601");
         const auto original = verifyReceipt(directory, scope, {"started", "completed"});
         auto output = std::make_shared<TeamTextResult>();
@@ -503,6 +605,7 @@ void crashRecovery(const QString& directory, const QString& module)
         rejected(start(service, scope, output), pr::ErrorCode::ConfigConflict);
         CHECK(output->roles.isEmpty() && model.calls == 0);
         const auto recovered = verifyReceipt(directory, scope, {"interrupted", "completed"});
+        CHECK(savedGeneration(recovered) == savedGeneration(original));
         rejected(start(service, scope, output), pr::ErrorCode::ConfigConflict);
         CHECK(model.calls == 0 && readReceipt(directory, scope.owner.runId) == recovered);
     });
@@ -532,6 +635,7 @@ void nativeWorkerDrain()
     for (auto heldRole : roles) {
         const auto scope = identity({QLatin1String(teamTextDefinitionId), "Native drain fixture", token},
                                     "native-worker-drain-2601-" + teamTextRoleId(heldRole));
+        const auto assignments = loom_ai::team_text::makeAssignments(scope, QUuid::createUuid().toString(QUuid::WithoutBraces));
         std::array<ExitPoint, 2> exits;
         auto& held = exits.at(index(heldRole));
         auto& released = exits.at(1 - index(heldRole));
@@ -540,7 +644,9 @@ void nativeWorkerDrain()
         auto heldAtExit = held.exitEntered.get_future();
         const loom_ai::team_text::Hooks hooks{
             [] { return false; },
-            [](const TeamTextChild&) {},
+            [&](const loom_ai::team_text::Assignment& assignment) {
+                CHECK(loom_ai::team_text::sameAssignment(assignment, assignments.at(index(assignment.child.role))));
+            },
             [&](const TeamTextChild& child) {
                 auto& exitPoint = exits.at(index(child.role));
                 thread_local ExitProbe probe{exitPoint};
@@ -552,9 +658,12 @@ void nativeWorkerDrain()
                 return TeamTextRoleResult{child, Status::Completed, Error::None,
                                           child.role == Role::Reviewer ? reviewText : summaryText};
             },
-            [](const TeamTextRoleResult&) {},
+            [&](const loom_ai::team_text::Assignment& assignment, const TeamTextRoleResult& result) {
+                CHECK(loom_ai::team_text::sameAssignment(assignment, assignments.at(index(result.child.role))));
+                CHECK(sameTeamTextChild(assignment.child, result.child));
+            },
         };
-        auto parent = std::async(std::launch::async, [&] { return loom_ai::team_text::run(scope, hooks); });
+        auto parent = std::async(std::launch::async, [&] { return loom_ai::team_text::run(scope, assignments, hooks); });
         const bool heldRunning = heldStarted.wait_for(4s) == std::future_status::ready;
         const bool siblingRunning = releasedStarted.wait_for(4s) == std::future_status::ready;
         const bool waitingForBoth = parent.wait_for(20ms) == std::future_status::timeout;

@@ -13,13 +13,26 @@ namespace {
 
 namespace disk = receipt_detail;
 using TeamRole = ports::TeamTextRole;
-using Statuses = std::array<ReceiptStatus, 2>;
+using TeamError = ports::TeamTextRoleError;
+using TeamStatus = ports::TeamTextRoleStatus;
 constexpr std::array<TeamRole, 2> roles{TeamRole::Reviewer, TeamRole::Summarizer};
 
-struct Record {
+struct OwnerProof {
     QString identity;
     std::array<QString, 2> children;
-    Statuses statuses{ReceiptStatus::Accepted, ReceiptStatus::Accepted};
+};
+
+struct Entry {
+    QString child, member, capability, generation;
+    ReceiptStatus status = ReceiptStatus::Accepted;
+    TeamError error = TeamError::None;
+    QString outcomeSha256;
+};
+
+struct Record {
+    int format = 3;
+    QString identity;
+    std::array<Entry, 2> children;
 };
 
 std::size_t roleIndex(TeamRole role)
@@ -31,7 +44,12 @@ std::size_t roleIndex(TeamRole role)
     throw ReceiptError(ReceiptErrorCode::Invalid, "Invalid team text receipt role");
 }
 
-Record expectedRecord(const ports::TeamTextIdentity& identity)
+Member expectedMember(std::size_t index)
+{
+    return describe(index == 0 ? Role::Reviewer : Role::Summarizer);
+}
+
+OwnerProof expectedOwner(const ports::TeamTextIdentity& identity)
 {
     if (!ports::validTeamTextIdentity(identity))
         throw ReceiptError(ReceiptErrorCode::Invalid, "Invalid team text receipt identity");
@@ -44,14 +62,79 @@ Record expectedRecord(const ports::TeamTextIdentity& identity)
         {ports::teamTextChildId(identity, TeamRole::Reviewer), ports::teamTextChildId(identity, TeamRole::Summarizer)}};
 }
 
+Record initialRecord(const ports::TeamTextIdentity& identity, const team_text::Assignments& assignments)
+{
+    const auto owner = expectedOwner(identity);
+    if (assignments[0].generation != assignments[1].generation)
+        throw ReceiptError(ReceiptErrorCode::Invalid, "Team board assignments must share one mounted generation");
+    Record record;
+    record.identity = owner.identity;
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+        const auto& item = assignments[i];
+        const auto member = expectedMember(i);
+        const ports::TeamTextChild expected{identity, roles[i], owner.children[i]};
+        if (!ports::sameTeamTextChild(item.child, expected) || item.memberId != QLatin1String(member.id) ||
+            item.capability != QLatin1String(member.capability) || !team_text::validGeneration(item.generation))
+            throw ReceiptError(ReceiptErrorCode::Invalid, "Invalid team board assignment");
+        record.children[i] = {item.child.childId, item.memberId, item.capability, item.generation};
+    }
+    return record;
+}
+
+QString errorName(TeamError error)
+{
+    switch (error) {
+    case TeamError::None: return QStringLiteral("none");
+    case TeamError::Refused: return QStringLiteral("refused");
+    case TeamError::Unavailable: return QStringLiteral("unavailable");
+    case TeamError::ModelFailed: return QStringLiteral("model_failed");
+    case TeamError::InvalidReply: return QStringLiteral("invalid_reply");
+    }
+    return {};
+}
+
+std::optional<TeamError> readError(const QString& name)
+{
+    for (const auto error : {TeamError::None, TeamError::Refused, TeamError::Unavailable, TeamError::ModelFailed, TeamError::InvalidReply})
+        if (name == errorName(error)) return error;
+    return {};
+}
+
+QString outcomeDigest(std::size_t index, const Entry& entry, const QString& text)
+{
+    const QJsonArray record{QStringLiteral("loom.ai.team-text-board-outcome/v3"), ports::teamTextRoleId(roles[index]),
+        entry.child, entry.member, entry.capability, entry.generation, QString(disk::statusName(entry.status)), errorName(entry.error), text};
+    return disk::sha256(QJsonDocument(record).toJson(QJsonDocument::Compact));
+}
+
+std::optional<ReceiptStatus> validOutcomeStatus(const ports::TeamTextRoleResult& outcome)
+{
+    if (outcome.status == TeamStatus::Completed && outcome.error == TeamError::None &&
+        ports::validTeamTextModelReply(outcome.child, {outcome.child, outcome.text})) return ReceiptStatus::Completed;
+    if (outcome.status == TeamStatus::Failed && outcome.error != TeamError::None &&
+        !errorName(outcome.error).isEmpty() && outcome.text.isEmpty()) return ReceiptStatus::Failed;
+    if (outcome.status == TeamStatus::Cancelled && outcome.error == TeamError::None && outcome.text.isEmpty())
+        return ReceiptStatus::Cancelled;
+    return {};
+}
+
 QByteArray encode(const disk::ParentPaths& paths, const Record& record)
 {
     QJsonArray children;
     for (std::size_t i = 0; i < roles.size(); ++i) {
-        children.append(QJsonObject{{QStringLiteral("role"), ports::teamTextRoleId(roles[i])},
-            {QStringLiteral("child"), record.children[i]}, {QStringLiteral("status"), QString(disk::statusName(record.statuses[i]))}});
+        const auto& entry = record.children[i];
+        QJsonObject child{{QStringLiteral("role"), ports::teamTextRoleId(roles[i])},
+            {QStringLiteral("child"), entry.child}, {QStringLiteral("status"), QString(disk::statusName(entry.status))}};
+        if (record.format == 3) {
+            child.insert(QStringLiteral("member"), entry.member);
+            child.insert(QStringLiteral("capability"), entry.capability);
+            child.insert(QStringLiteral("generation"), entry.generation);
+            child.insert(QStringLiteral("error"), errorName(entry.error));
+            child.insert(QStringLiteral("outcome_sha256"), entry.outcomeSha256);
+        }
+        children.append(child);
     }
-    QJsonObject body{{QStringLiteral("format"), 2}, {QStringLiteral("parent"), paths.parent},
+    QJsonObject body{{QStringLiteral("format"), record.format}, {QStringLiteral("parent"), paths.parent},
         {QStringLiteral("identity"), record.identity}, {QStringLiteral("children"), children}};
     body.insert(QStringLiteral("sha256"), disk::sha256(QJsonDocument(body).toJson(QJsonDocument::Compact)));
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
@@ -62,25 +145,53 @@ QByteArray encode(const disk::ParentPaths& paths, const Record& record)
     throw ReceiptError(ReceiptErrorCode::Storage, "Invalid team text receipt");
 }
 
+bool validStoredOutcome(std::size_t index, const Entry& entry)
+{
+    if (entry.status == ReceiptStatus::Completed)
+        return entry.error == TeamError::None && disk::validDigest(entry.outcomeSha256);
+    if (entry.status == ReceiptStatus::Failed || entry.status == ReceiptStatus::Cancelled)
+        return (entry.status == ReceiptStatus::Failed) == (entry.error != TeamError::None) &&
+            entry.outcomeSha256 == outcomeDigest(index, entry, {});
+    return entry.error == TeamError::None && entry.outcomeSha256.isEmpty();
+}
+
 Record decode(const disk::ParentPaths& paths, const QJsonObject& body, const QByteArray& bytes)
 {
     Record record;
+    record.format = body.value(QStringLiteral("format")).toInt();
     record.identity = body.value(QStringLiteral("identity")).toString();
     const auto children = body.value(QStringLiteral("children")).toArray();
-    if (children.size() != static_cast<int>(roles.size()) || !disk::validDigest(record.identity)) invalidStoredReceipt();
+    if ((record.format != 2 && record.format != 3) || children.size() != static_cast<int>(roles.size()) ||
+        !disk::validDigest(record.identity)) invalidStoredReceipt();
     for (std::size_t i = 0; i < roles.size(); ++i) {
         const auto child = children.at(static_cast<int>(i)).toObject();
         const auto status = disk::readStatus(child.value(QStringLiteral("status")).toString());
-        record.children[i] = child.value(QStringLiteral("child")).toString();
+        auto& entry = record.children[i];
+        entry.child = child.value(QStringLiteral("child")).toString();
         if (!status || child.value(QStringLiteral("role")).toString() != ports::teamTextRoleId(roles[i]) ||
-            !disk::validDigest(record.children[i])) invalidStoredReceipt();
-        record.statuses[i] = *status;
+            !disk::validDigest(entry.child)) invalidStoredReceipt();
+        entry.status = *status;
+        const auto member = expectedMember(i);
+        entry.member = QString::fromLatin1(member.id);
+        entry.capability = QString::fromLatin1(member.capability);
+        if (record.format == 3) {
+            entry.generation = child.value(QStringLiteral("generation")).toString();
+            const auto error = readError(child.value(QStringLiteral("error")).toString());
+            if (!error || child.value(QStringLiteral("member")).toString() != entry.member ||
+                child.value(QStringLiteral("capability")).toString() != entry.capability ||
+                !team_text::validGeneration(entry.generation)) invalidStoredReceipt();
+            entry.error = *error;
+            entry.outcomeSha256 = child.value(QStringLiteral("outcome_sha256")).toString();
+            if (!validStoredOutcome(i, entry)) invalidStoredReceipt();
+        }
     }
-    if (record.children[0] == record.children[1] || bytes != encode(paths, record)) invalidStoredReceipt();
+    if (record.children[0].child == record.children[1].child ||
+        record.children[0].generation != record.children[1].generation ||
+        bytes != encode(paths, record)) invalidStoredReceipt();
     return record;
 }
 
-std::optional<Statuses> recover(const disk::ParentPaths& paths, const QString& runId, const Record& expected)
+std::optional<Record> recover(const disk::ParentPaths& paths, const QString& runId, const OwnerProof& expected)
 {
     const auto bytes = disk::read(paths);
     if (!bytes) return {};
@@ -91,83 +202,100 @@ std::optional<Statuses> recover(const disk::ParentPaths& paths, const QString& r
         throw ReceiptError(ReceiptErrorCode::Duplicate, "Parent Run is already bound to a single delegated child");
     }
     auto saved = decode(paths, body, *bytes);
-    if (saved.identity != expected.identity || saved.children != expected.children)
+    if (saved.identity != expected.identity || saved.children[0].child != expected.children[0] ||
+        saved.children[1].child != expected.children[1])
         throw ReceiptError(ReceiptErrorCode::Duplicate, "Parent Run is already bound to another team text identity");
 
     bool changed = false;
-    for (auto& status : saved.statuses) {
-        if (disk::unsettled(status)) {
-            status = ReceiptStatus::Interrupted;
+    for (auto& entry : saved.children) {
+        if (disk::unsettled(entry.status)) {
+            entry.status = ReceiptStatus::Interrupted;
             changed = true;
         }
     }
     if (changed) disk::write(paths, encode(paths, saved));
-    return saved.statuses;
+    return saved;
 }
 
 } // namespace
 
 struct TeamTextReceipt::State {
-    State(const QString& directory, const ports::TeamTextIdentity& identity)
-        : paths(disk::parentPaths(directory, identity.owner.runId)), record(expectedRecord(identity)), lease(paths.lock())
+    State(const QString& directory, const ports::TeamTextIdentity& identity, const team_text::Assignments& expected)
+        : paths(disk::parentPaths(directory, identity.owner.runId)), assignments(expected),
+          record(initialRecord(identity, assignments)), lease(paths.lock())
     {
         disk::createStore(paths);
         disk::acquire(lease);
-        if (recover(paths, identity.owner.runId, record))
+        if (recover(paths, identity.owner.runId, {record.identity, {record.children[0].child, record.children[1].child}}))
             throw ReceiptError(ReceiptErrorCode::Duplicate, "Parent Run already has a team text receipt");
         disk::createMarker(paths);
         disk::write(paths, encode(paths, record));
     }
 
-    void save(std::size_t index, ReceiptStatus status)
+    void save(std::size_t index, Entry entry)
     {
         auto next = record;
-        next.statuses[index] = status;
+        next.children[index] = std::move(entry);
         disk::write(paths, encode(paths, next));
         record = std::move(next);
     }
 
     disk::ParentPaths paths;
+    const team_text::Assignments assignments;
     Record record;
     QLockFile lease;
     std::mutex writer;
 };
 
-TeamTextReceipt::TeamTextReceipt(const QString& directory, const ports::TeamTextIdentity& identity)
-    : state_(std::make_unique<State>(directory, identity)) {}
+TeamTextReceipt::TeamTextReceipt(const QString& directory, const ports::TeamTextIdentity& identity,
+                                 const team_text::Assignments& assignments)
+    : state_(std::make_unique<State>(directory, identity, assignments)) {}
 
 TeamTextReceipt::~TeamTextReceipt() = default;
 
-void TeamTextReceipt::markStarted(TeamRole role)
+void TeamTextReceipt::markStarted(const team_text::Assignment& assignment)
 {
-    const auto index = roleIndex(role);
+    const auto index = roleIndex(assignment.child.role);
     const std::lock_guard lock(state_->writer);
-    if (state_->record.statuses[index] != ReceiptStatus::Accepted)
+    auto entry = state_->record.children[index];
+    if (!team_text::sameAssignment(assignment, state_->assignments[index]) || entry.status != ReceiptStatus::Accepted)
         throw ReceiptError(ReceiptErrorCode::Invalid, "Team text child cannot start from its saved state");
-    state_->save(index, ReceiptStatus::Started);
+    entry.status = ReceiptStatus::Started;
+    state_->save(index, std::move(entry));
 }
 
-void TeamTextReceipt::settle(TeamRole role, ReceiptStatus status)
+void TeamTextReceipt::settle(const team_text::Assignment& assignment, const ports::TeamTextRoleResult& result)
 {
-    const auto index = roleIndex(role);
+    const auto index = roleIndex(assignment.child.role);
+    const auto status = validOutcomeStatus(result);
     const std::lock_guard lock(state_->writer);
-    const auto previous = state_->record.statuses[index];
-    const bool completed = status == ReceiptStatus::Completed && previous == ReceiptStatus::Started;
-    const bool stopped = (status == ReceiptStatus::Failed || status == ReceiptStatus::Cancelled) && disk::unsettled(previous);
-    if (!completed && !stopped)
+    auto entry = state_->record.children[index];
+    const bool maySettle = status == ReceiptStatus::Completed ? entry.status == ReceiptStatus::Started : disk::unsettled(entry.status);
+    if (!status || !maySettle || !team_text::sameAssignment(assignment, state_->assignments[index]) ||
+        !ports::sameTeamTextChild(result.child, assignment.child))
         throw ReceiptError(ReceiptErrorCode::Invalid, "Team text child cannot settle from its saved state");
-    state_->save(index, status);
+    entry.status = *status;
+    entry.error = result.error;
+    entry.outcomeSha256 = outcomeDigest(index, entry, result.text);
+    state_->save(index, std::move(entry));
 }
 
-std::optional<std::array<ReceiptStatus, 2>> TeamTextReceipt::inspect(const QString& directory,
-                                                                   const ports::TeamTextIdentity& identity)
+std::optional<team_text::BoardSnapshot> TeamTextReceipt::inspect(const QString& directory, const ports::TeamTextIdentity& identity)
 {
-    const auto expected = expectedRecord(identity);
+    const auto expected = expectedOwner(identity);
     const auto paths = disk::parentPaths(directory, identity.owner.runId);
     if (!disk::hasStore(paths)) return {};
     QLockFile lease(paths.lock());
     disk::acquire(lease);
-    return recover(paths, identity.owner.runId, expected);
+    const auto record = recover(paths, identity.owner.runId, expected);
+    if (!record) return {};
+    team_text::BoardSnapshot board;
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+        const auto& entry = record->children[i];
+        board[i] = {{{identity, roles[i], entry.child}, entry.member, entry.capability, entry.generation},
+                    entry.status, entry.error, entry.outcomeSha256};
+    }
+    return board;
 }
 
 } // namespace loom_ai::delegation
