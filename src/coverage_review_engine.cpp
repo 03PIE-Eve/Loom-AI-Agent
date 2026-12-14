@@ -227,12 +227,9 @@ WorkflowRunSnapshot publicSnapshot(const WorkflowRunIdentity& identity, const Ch
     return view;
 }
 
-std::optional<Checkpoint> readCheckpoint(const Paths& path, const WorkflowRunIdentity& identity)
+Checkpoint decodeCheckpoint(Json envelope, const WorkflowRunIdentity& identity)
 {
-    const auto bytes = readAtomic(path.checkpoint);
-    if (!bytes) return {};
     try {
-        auto envelope = Json::parse(*bytes);
         const auto expected = envelope.at("checksum").get<std::string>();
         envelope.erase("checksum");
         if (checksum(envelope.dump()).toStdString() != expected || envelope.at("version") != 1)
@@ -261,6 +258,17 @@ std::optional<Checkpoint> readCheckpoint(const Paths& path, const WorkflowRunIde
                 throw Error(Code::Storage, "Invalid coverage checkpoint attempt");
         }
         return Checkpoint{status, std::move(plan)};
+    } catch (const Json::exception&) {
+        throw Error(Code::Storage, "Malformed coverage checkpoint");
+    }
+}
+
+std::optional<Checkpoint> readCheckpoint(const Paths& path, const WorkflowRunIdentity& identity)
+{
+    const auto bytes = readAtomic(path.checkpoint);
+    if (!bytes) return {};
+    try {
+        return decodeCheckpoint(Json::parse(*bytes), identity);
     } catch (const Json::exception&) {
         throw Error(Code::Storage, "Malformed coverage checkpoint");
     }
@@ -435,6 +443,24 @@ Checkpoint requireCheckpoint(const Paths& path, const WorkflowRunIdentity& ident
 }
 
 } // namespace
+
+bool ownsCheckpoint(const QString& stem, const QByteArray& bytes)
+{
+    try {
+        auto record = Json::parse(bytes.constData(), bytes.constData() + bytes.size());
+        if (record.size() != 5 || record.dump() != bytes.toStdString()) return false;
+        const auto& fields = record.at("identity");
+        const auto text = [&](const char* key) { return QString::fromStdString(fields.at(key).get<std::string>()); };
+        WorkflowRunIdentity identity{{text("history"), text("conversation"), text("workspace"), text("task"), text("run")},
+                                     text("template"), text("input").toLatin1(), text("model").toLatin1()};
+        if (identity.templateId != QLatin1String(templateId) || !validWorkflowIdentity(identity) ||
+            checksum(Json::array({fields.at("history"), fields.at("run")}).dump()) != stem.toLatin1()) return false;
+        decodeCheckpoint(std::move(record), identity);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
 
 WorkflowRunSnapshot execute(const QString& directory, const WorkflowRunRequest& request, bool resume, const Hooks& hooks)
 {

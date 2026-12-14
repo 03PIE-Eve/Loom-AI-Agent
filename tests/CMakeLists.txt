@@ -1,3 +1,7 @@
+add_executable(loom_ai_agent_cleanup_tests local_data_uninstall.cpp)
+target_link_libraries(loom_ai_agent_cleanup_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt loom_ai_agent_sqlite)
+add_test(NAME loom_ai.agent_cleanup COMMAND loom_ai_agent_cleanup_tests)
+
 add_library(loom_ai_agent_timeout_fixture STATIC timed_tool.cpp)
 target_link_libraries(loom_ai_agent_timeout_fixture PRIVATE loom_wuwe_runner)
 target_compile_options(loom_ai_agent_timeout_fixture PRIVATE /bigobj /Zc:__cplusplus)

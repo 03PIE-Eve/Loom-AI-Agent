@@ -6,6 +6,7 @@
 #include <string>
 
 namespace loom_ai::workflow {
+bool ownsCheckpoint(const std::string& stem, const std::string& bytes);
 struct Scope {
     std::filesystem::path directory;
     std::string taskId, runId, materialId, snapshotSha256;

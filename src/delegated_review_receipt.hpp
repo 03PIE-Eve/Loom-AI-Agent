@@ -65,6 +65,7 @@ struct SingleRecord {
 
 QString sha256(const QByteArray&);
 bool validDigest(const QString&);
+bool ownsReceipt(const QString& parent, const QByteArray& bytes);
 QString parentDigest(const QString& parentRunId);
 ParentPaths parentPaths(const QString& directory, const QString& parentRunId);
 bool hasStore(const ParentPaths&);

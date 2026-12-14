@@ -5,6 +5,8 @@
 
 namespace loom_ai::coverage_review {
 
+bool ownsCheckpoint(const QString& stem, const QByteArray& bytes);
+
 enum class StopReason { None, Interrupted, Cancelled };
 enum class Code { Invalid, Conflict, Storage, Protocol, NotFound };
 

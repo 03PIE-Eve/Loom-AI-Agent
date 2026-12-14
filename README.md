@@ -2,6 +2,16 @@
 
 Orchestrate conversation turns with Wuwe, using Loom's model and execution services.
 
+## Removing Agent data
+
+Ordinary removal keeps Agent data. With **Remove all local data** selected, Loom calls the Agent factory after the instance has stopped. This build requires the Windows SDK providing `plugin_runtime/module/qt_local_data_files.hpp`. The SDK pins directories and opens private files by handle. The Agent validates its own checkpoint, receipt and question database formats before requesting deletion.
+
+The default locations are `loom-ai-agent/workflows` and `loom-ai-agent/questions` under the application data directory. The same checks apply to absolute `workflowDir` and `questionJournalDir` paths supplied by Loom. Only recognized material checkpoints, requirements coverage checkpoints, delegated or team receipts and user question records are eligible. Skills, source documents, unrelated files, Session history and Harness journals remain under their original owners. Configured directories are never recursively removed. A locked file, hard link or redirected path can prevent cleanup. Close active instances and retry after resolving the conflict.
+
+Agent 0.23 adds a Loom application identifier to each new Wuwe question run. Cleanup checks SQLite integrity, schema and ownership of every run. Older suspended runs remain identifiable through Loom's question metadata. Only default directories and locations in the supplied configurations are inspected.
+
+Preflight verifies every configured location before any deletion. Unrelated documents and databases are left alone. If enumeration fails, a recognizable checkpoint or receipt is damaged, or a question database has mixed or ambiguous ownership, cleanup returns an error and keeps the data. Resolve the problem and retry. Removal is idempotent. A failure during Windows file disposal can leave some of the verified files already removed.
+
 ## Build decision
 
 Wuwe 1.0.0 owns the model/tool loop. The independent Agent package links its C++20 implementation privately into the service DLL. Loom's model port supplies the approved provider and context, and the Harness port supplies tools and approvals. Qt service code and the installed business contracts continue to compile as C++17.
