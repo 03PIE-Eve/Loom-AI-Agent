@@ -219,6 +219,27 @@ std::optional<Record> recover(const disk::ParentPaths& paths, const QString& run
 
 } // namespace
 
+bool receipt_detail::ownsReceipt(const QString& parent, const QByteArray& bytes)
+{
+    const auto body = QJsonDocument::fromJson(bytes).object();
+    if (!validDigest(parent) || body.value("parent") != parent) return false;
+    const ParentPaths paths{{}, parent};
+    try {
+        if (body.value("format").toInt() == 1) {
+            const auto child = body.value("child").toString();
+            if (!validDigest(child)) return false;
+            // A stored receipt contains only the parent's one-way digest.
+            // Verify its canonical encoding, role, status and child digest.
+            decodeSingle(paths, body.value("role") == QLatin1String(roleId(Role::Reviewer)) ? child : QString{}, bytes);
+        } else {
+            decode(paths, body, bytes);
+        }
+        return true;
+    } catch (const ReceiptError&) {
+        return false;
+    }
+}
+
 struct TeamTextReceipt::State {
     State(const QString& directory, const ports::TeamTextIdentity& identity, const team_text::Assignments& expected)
         : paths(disk::parentPaths(directory, identity.owner.runId)), assignments(expected),

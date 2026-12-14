@@ -6,6 +6,8 @@
 
 namespace loom_ai::question {
 
+inline constexpr char applicationId[] = "loom.ai.agent.user-question";
+
 using Generate = std::function<ports::ModelReply(ports::ModelStep)>;
 using Cancelled = std::function<bool()>;
 
