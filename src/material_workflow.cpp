@@ -213,6 +213,31 @@ void approvedRead(Store& store, const Scope& scope, const Hooks& hooks)
 
 } // namespace
 
+bool ownsCheckpoint(const std::string& stem, const std::string& bytes)
+{
+    try {
+        auto saved = Json::parse(bytes);
+        if (saved.size() != 7 || saved.dump() != bytes || saved.at("version") != 1 ||
+            saved.at("task").get<std::string>().empty() ||
+            wuwe::common::sha256_hex(saved.at("task").get<std::string>()) != stem ||
+            saved.at("material").get<std::string>().empty() || !digest(saved.at("snapshot").get<std::string>())) return false;
+        const auto checksum = saved.at("checksum").get<std::string>();
+        saved.erase("checksum");
+        if (checksum != wuwe::common::sha256_hex(saved.dump())) return false;
+        const auto& steps = saved.at("steps");
+        if (steps.size() != 2 || !p::plan_step_status_from_string(steps.at("read").get<std::string>()) ||
+            !p::plan_step_status_from_string(steps.at("summary").get<std::string>())) return false;
+        const auto& receipt = saved.at("receipt");
+        if (receipt.is_null()) return steps.at("read") != "completed";
+        const auto result = receipt.at("result").get<std::string>();
+        return receipt.size() == 4 && !receipt.at("run").get<std::string>().empty() &&
+               receipt.at("action") == "workflow-read" && receipt.at("observed").is_boolean() &&
+               (result.empty() ? steps.at("read") != "completed" : digest(result) && receipt.at("observed") == true);
+    } catch (const Json::exception&) {
+        return false;
+    }
+}
+
 std::string run(const Scope& scope, const Hooks& hooks)
 {
     if (!scope.directory.is_absolute() || scope.taskId.empty() || scope.runId.empty() ||

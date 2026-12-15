@@ -1,10 +1,25 @@
 {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "kind": "service",
   "name": "Loom AI Agent",
   "publisher": "Loom AI",
   "categories": [
     "Workspace"
   ],
-  "description": "Orchestrate conversation turns using the model and execution services."
+  "description": "Orchestrate conversation turns using the model and execution services.",
+  "repository": "https://github.com/03PIE-Eve/Loom-AI-Agent",
+  "updateSource": {
+    "repository": "https://github.com/03PIE-Eve/Loom-AI-Agent",
+    "repositoryId": 1489709372
+  },
+  "companions": [
+    {
+      "moduleId": "org.loom.ai.harness",
+      "repository": "https://github.com/03PIE-Eve/Loom-AI-Harness",
+      "repositoryId": 1489709342,
+      "minVersion": "0.13.0",
+      "maxVersion": "1.0.0",
+      "optional": false
+    }
+  ]
 }

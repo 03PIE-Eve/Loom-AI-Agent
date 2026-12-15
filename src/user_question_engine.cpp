@@ -286,6 +286,7 @@ wuwe::llm_agent_run_options options(const std::shared_ptr<runtime::agent_run_run
     wuwe::llm_agent_run_options result;
     result.runtime = store;
     result.context.run_id = key;
+    result.context.application_id = applicationId;
     result.context.conversation_id = utf8(scope.conversationId);
     result.context.workspace_id = utf8(scope.workspaceId);
     result.max_in_flight_tool_invocations = 1;
