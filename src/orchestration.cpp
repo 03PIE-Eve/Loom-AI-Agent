@@ -200,6 +200,7 @@ struct Orchestration::State final : OwnerWork {
 
     pr::ServiceRef<ModelPort> model;
     pr::ServiceRef<HarnessPort> harness;
+    std::optional<pr::ServiceRef<RunToolsPort>> platform;
     std::optional<WorkspaceSearchPorts> workspace;
     std::optional<ToolDescription> workspaceSkillTool;
     RunInput input;
@@ -298,6 +299,15 @@ struct Orchestration::State final : OwnerWork {
         checkAdmission();
         advertised.clear();
         std::vector<engine::Tool> tools;
+        if (platform) {
+            if (modelStep == 1) {
+                const auto loaded = platform->withService([&](RunToolsPort& port) { advertised = port.tools(input.runId); });
+                if (!loaded.hasValue()) throw PortFailure{loaded.error()};
+                if (advertised.isEmpty()) throw engine::Error(engine::Code::MissingTool, "Platform tools retired");
+                for (const auto& item : advertised) tools.push_back(frameworkTool(item));
+            }
+            return tools;
+        }
         if (workspace) {
             if (modelStep == 1) workspaceCatalog();
             else if (modelStep == 2 && !discoveredFiles.isEmpty() && available(workspace->read)) {
@@ -416,7 +426,7 @@ struct Orchestration::State final : OwnerWork {
         if (update) update({"agent.model." + QString::number(step), "progress", QStringLiteral("正在调用模型")});
         checkAdmission();
         auto output = std::make_shared<ModelReply>();
-        const int workspaceCallLimit = request.tools.isEmpty() ? 0 : 1;
+        const int actionLimit = request.tools.isEmpty() ? 0 : 1;
         return invoke([&] {
             if (!preparedCall.isEmpty()) {
                 return context->service.invoke([this, runId = std::move(request.runId), cancel = request.cancel,
@@ -429,9 +439,9 @@ struct Orchestration::State final : OwnerWork {
                 if (workspaceSkillRevoked()) return pr::failedTask(workspaceSearchSkillExpired());
                 return port.generate(std::move(request), stream(), output);
             });
-        }, [this, output, workspaceCallLimit] {
-            if (workspace && output->toolCalls.size() > workspaceCallLimit)
-                throw engine::Error(engine::Code::Protocol, "A workspace model step accepts at most one advertised call");
+        }, [this, output, actionLimit] {
+            if ((workspace || platform) && output->toolCalls.size() > actionLimit)
+                throw engine::Error(engine::Code::Protocol, "This model step accepts at most one advertised call");
             return engine::ModelReply{output->text.toStdString(),
                 QJsonDocument(output->toolCalls).toJson(QJsonDocument::Compact).toStdString()};
         });
@@ -457,6 +467,30 @@ struct Orchestration::State final : OwnerWork {
             }
             return returnText ? output->text.toStdString() : std::string{};
         }, [this] { actionId.clear(); });
+    }
+
+    /** @brief 将原始参数及两个编号交给 Harness。只有已确认披露的投影可进入 Wuwe 续写。 */
+    std::future<std::string> executePlatform(const std::string& id, const engine::Tool& tool,
+                                             const std::string& wire, const std::string& bytes)
+    {
+        checkAdmission();
+        PlatformAction action{{input.runId, QString::fromStdString(wire), QString::fromStdString(tool.name),
+                               QByteArray::fromStdString(bytes)}, QString::fromStdString(id),
+                               QString::fromStdString(tool.generation)};
+        auto output = std::make_shared<PlatformResult>();
+        return invoke([&] {
+            return platform->invoke([this, action = std::move(action), output](RunToolsPort& port) mutable {
+                return port.execute(std::move(action), update, output);
+            });
+        }, [output] {
+            if (output->state == PlatformState::Completed && !output->projection.isEmpty())
+                return output->projection.toStdString();
+            if (output->state == PlatformState::Cancelled || output->state == PlatformState::Denied)
+                throw PortFailure{pr::makeError(pr::ErrorCode::OperationCancelled, "平台操作已取消或未获批准")};
+            const auto message = output->state == PlatformState::Withheld ? "业务已执行，结果未发送给模型" :
+                                 output->state == PlatformState::Reconcile ? "业务结果待核实，请勿重复执行" : "平台工具不可用";
+            throw PortFailure{pr::makeError(pr::ErrorCode::CallbackFailed, message)};
+        });
     }
 
     template<class Port, class Action>
@@ -544,9 +578,10 @@ struct Orchestration::State final : OwnerWork {
         };
         hooks.execute = [this](const std::string& action, const engine::Tool& tool, const std::string& args,
                              const std::string& wireCallId) {
-            const auto arguments = QJsonDocument::fromJson(QByteArray::fromStdString(args));
-            if (!arguments.isObject()) throw engine::Error(engine::Code::Protocol, "Invalid tool arguments");
             return onOwner([&] {
+                if (platform) return executePlatform(action, tool, wireCallId, args);
+                const auto arguments = QJsonDocument::fromJson(QByteArray::fromStdString(args));
+                if (!arguments.isObject()) throw engine::Error(engine::Code::Protocol, "Invalid tool arguments");
                 return workspace ? executeSearch(action, tool, wireCallId, arguments.object(), args) :
                                    execute(action, tool, arguments.object(), true);
             }).get();
@@ -788,6 +823,12 @@ void Orchestration::start()
     state->launch([state, prompt = state->input.prompt.toStdString()] {
         return state->runAgent(prompt);
     });
+}
+
+void Orchestration::startPlatform(pr::ServiceRef<RunToolsPort> port)
+{
+    state_->platform = port;
+    start();
 }
 
 void Orchestration::startWorkspaceSearch(WorkspaceSearchPorts ports)
