@@ -1,5 +1,7 @@
 {
   "formatVersion": 2,
+  "lifecycle": "restartOnly",
+  "stateTransfer": false,
   "kind": "service",
   "name": "Loom AI Agent",
   "publisher": "Loom AI",
@@ -17,8 +19,8 @@
       "moduleId": "org.loom.ai.harness",
       "repository": "https://github.com/03PIE-Eve/Loom-AI-Harness",
       "repositoryId": 1489709342,
-      "minVersion": "0.13.0",
-      "maxVersion": "1.0.0",
+      "minVersion": "0.16.0",
+      "maxVersion": "0.17.0",
       "optional": false
     }
   ]
