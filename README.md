@@ -96,7 +96,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-This revision targets Loom 1.1.0 (Workbench contract 7). [CMake](CMakeLists.txt) requires PluginRuntime 0.4.0 exactly and a compatible LoomAiContracts 2.x package starting at 2.0. Use 2.10.0 to reproduce the eight-plugin release. A build for Loom 2.0 requires contract 8 adaptation and separate verification. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.0.0 exactly. Restart the workbench to activate an update. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release
