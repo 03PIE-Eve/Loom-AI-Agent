@@ -2,6 +2,10 @@
 
 Agent orchestrates conversation turns with Wuwe. [Session](https://github.com/03PIE-Eve/Loom-AI-Session) admits runs, publishes the scoped model ports and saves public history. LLM performs individual model requests. [Harness](https://github.com/03PIE-Eve/Loom-AI-Harness) handles approvals, tool dispatch and receipts. Agent lists Harness as a required companion in [package.json](package.json).
 
+## Optional platform actions
+
+When Harness offers a live platform tool, Agent exposes a platform preset without attachments. Wuwe carries the original model call ID and its own action ID through one approved action. The second request can summarize the shared result only. Removing the [bridge](https://github.com/03PIE-Eve/Loom-AI-Capability-Bridge) withdraws this preset. Ordinary analysis and direct chat remain available.
+
 ## Removing Agent data
 
 Ordinary removal keeps Agent data. With **Remove all local data** selected, Loom calls the Agent factory after the instance has stopped. This build requires the Windows SDK providing `plugin_runtime/module/qt_local_data_files.hpp`. The SDK pins directories and opens private files by handle. The Agent validates its own checkpoint, receipt and question database formats before requesting deletion.
@@ -96,7 +100,7 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.0.0 exactly. Restart the workbench to activate an update. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.1.0 exactly. Restart the workbench to activate an update. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

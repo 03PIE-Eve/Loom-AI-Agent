@@ -91,6 +91,8 @@ public:
     void bindWorkspaceSearch(std::optional<BoundPort<WorkspaceSearchToolPort>> value) { workspace_.literal = std::move(value); }
     void bindWorkspaceQuery(std::optional<BoundPort<WorkspaceQueryToolPort>> value) { workspace_.query = std::move(value); }
     void bindWorkspaceRead(std::optional<BoundPort<WorkspaceReadToolPort>> value) { workspace_.read = std::move(value); }
+    /** @brief 只在本代 Harness 能提供工具时开放平台模式。 */
+    void bindPlatform(std::optional<BoundPort<RunToolsPort>> value) { platform_ = std::move(value); }
     void bindWorkflow(WorkflowPorts ports) { workflow_ = std::move(ports); }
     void unbindWorkflow() { workflow_.reset(); }
 
@@ -110,6 +112,7 @@ public:
             result.append({QStringLiteral("delegated-review"), QStringLiteral("委派文字审阅")});
         if (canRouteSkills())
             result.append({QStringLiteral("skill-routing"), QStringLiteral("自动选择技能")});
+        if (platformReady()) result.append({QString::fromLatin1(platformPreset), QStringLiteral("调用平台能力")});
         if (available(workspace_.literal) || available(workspace_.query))
             result.append({QString::fromLatin1(workspaceSearchPreset), QStringLiteral("查找工作区内容")});
         if (available(skillModel_))
@@ -218,6 +221,14 @@ private:
         }
     }
 
+    /** @brief 模型计量和工具状态必须同时可用，不能仅凭服务键展示空预设。 */
+    bool platformReady() const
+    {
+        bool active = false;
+        return available(context_) && available(platform_) &&
+            platform_->service.withService([&](RunToolsPort& port) { active = port.available(); }).hasValue() && active;
+    }
+
     pr::Result<SelectedPreset> select(const QString& id) const
     {
         using Result = pr::Result<SelectedPreset>;
@@ -252,6 +263,12 @@ private:
             preset.launch = [port = routing_->service, skills = skills_](Orchestration& worker) {
                 worker.startSkillRouting(port, skills);
             };
+        } else if (id == platformPreset) {
+            if (!platformReady()) return missing();
+            preset.strictText = true;
+            preset.context = context_;
+            preset.lifetime = platform_->lifetime;
+            preset.launch = [port = platform_->service](Orchestration& worker) { worker.startPlatform(port); };
         } else if (id == workspaceSearchPreset) {
             if (!available(workspace_.literal) && !available(workspace_.query)) return missing();
             preset.strictText = true;
@@ -361,6 +378,7 @@ private:
     std::optional<BoundPort<SkillModelPort>> skillModel_;
     std::optional<BoundPort<SkillRoutingPort>> routing_;
     std::optional<BoundPort<WorkspaceSearchSkillModelPort>> workspaceSearchSkill_;
+    std::optional<BoundPort<RunToolsPort>> platform_;
     WorkspaceSearchPorts workspace_;
     FrozenSkills skills_;
     bool canRouteSkills() const { return available(routing_) && available(skillModel_) && !skills_.isEmpty(); }
@@ -428,6 +446,8 @@ Task publishAgent(pr::Context context)
     if (!bound.hasValue()) return pr::failedTask(bound.error());
     auto meter = context.inject(optionalPreset(agent, agentContextKey, &Agent::bindContext));
     if (!meter.hasValue()) return pr::failedTask(meter.error());
+    auto platform = context.inject(optionalPreset(agent, runToolsKey, &Agent::bindPlatform));
+    if (!platform.hasValue()) return pr::failedTask(platform.error());
     auto review = context.inject(optionalPreset(agent, delegatedReviewKey, &Agent::bindReview));
     if (!review.hasValue()) return pr::failedTask(review.error());
     auto skills = context.inject(optionalPreset(agent, skillModelKey, &Agent::bindSkills));

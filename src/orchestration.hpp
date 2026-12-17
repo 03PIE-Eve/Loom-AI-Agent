@@ -1,6 +1,7 @@
 #pragma once
 
 #include <loom_ai/ports.hpp>
+#include <loom_ai/platform_tools.hpp>
 #include <loom_ai/agent_context.hpp>
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/conversation_goal.hpp>
@@ -52,6 +53,8 @@ public:
                   std::optional<BoundPort<loom_ai::ports::AgentContextPort>> context = {});
     ~Orchestration();
     void start();
+    /** @brief 只读取 Session 已打开的快照，首轮最多派发一次。 */
+    void startPlatform(plugin_runtime::ServiceRef<loom_ai::ports::RunToolsPort>);
     void startWorkspaceSearch(WorkspaceSearchPorts);
     void startWorkspaceSearchSkill(plugin_runtime::ServiceRef<loom_ai::ports::WorkspaceSearchSkillModelPort> gateway,
                                    QString presetId, BoundPort<loom_ai::ports::WorkspaceSearchToolPort> literal,

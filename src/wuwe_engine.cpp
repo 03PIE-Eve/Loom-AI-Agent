@@ -90,7 +90,10 @@ public:
             checkCancellation();
             const auto& binding = bindings_.at(invocation.call_id);
             const auto& wireCallId = binding.wire.at("id").get_ref<const std::string&>();
-            return {.content = hooks_.execute(invocation.call_id, binding.tool, invocation.arguments_json, wireCallId)};
+            const auto& raw = binding.wire.at("function").at("arguments").get_ref<const std::string&>();
+            if (raw != invocation.arguments_json)
+                throw Error(Code::Protocol, "Tool arguments changed after model admission");
+            return {.content = hooks_.execute(invocation.call_id, binding.tool, raw, wireCallId)};
         } catch (...) {
             // Wuwe converts provider exceptions into model-visible tool
             // failures. Preserve Loom's original error across that boundary.
