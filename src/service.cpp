@@ -1,3 +1,6 @@
+/** @file service.cpp
+ * @brief 在 Agent 根实例下独立装配编排、预设和各类工作流。
+ */
 #include "service.hpp"
 #include "goal_service.hpp"
 #include "plan_review_service.hpp"
@@ -7,6 +10,7 @@
 #include "workflow_ports.hpp"
 #include "workflow_template_service.hpp"
 #include "team_text_service.hpp"
+#include <plugin_runtime/composition.hpp>
 #include <loom_ai/agent_context.hpp>
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/planning.hpp>
@@ -410,12 +414,9 @@ pr::Runtime optionalPreset(const std::shared_ptr<Agent>& agent, const char* key,
     }, {pr::ServiceRequirement::of<Port>({key})});
 }
 
-Task publishAgent(pr::Context context)
+/** @brief 在模型端口与 Harness 同时可用时发布编排服务。 */
+Task publishAgent(pr::Context context, pr::ServiceRef<ModelPort> model, pr::ServiceRef<HarnessPort> harness)
 {
-    auto model = context.consume<ModelPort>({modelKey});
-    if (!model.hasValue()) return pr::failedTask(model.error());
-    auto harness = context.consume<HarnessPort>({harnessKey});
-    if (!harness.hasValue()) return pr::failedTask(harness.error());
     const auto config = QJsonDocument::fromJson(QByteArray::fromStdString(context.config())).object();
     auto directory = config.value("workflowDir").toString();
     if (config.contains("workflowDir") && !QDir::isAbsolutePath(directory))
@@ -428,7 +429,7 @@ Task publishAgent(pr::Context context)
     if (!skillDirectory.isUndefined() && (!skillDirectory.isString() || skillDirectory.toString().isEmpty()))
         qWarning() << "Loom AI Agent Skills: skillsDir must be an absolute local directory";
     auto catalog = loom_ai::skills::loadCatalog(std::filesystem::path(skillDirectory.toString().toStdWString()));
-    auto agent = std::make_shared<Agent>(model.value(), harness.value(), directory, std::move(catalog));
+    auto agent = std::make_shared<Agent>(model, harness, directory, std::move(catalog));
     auto cleanup = context.effect([agent](pr::EffectSetupContext scope) {
         // Retirement signals the effect token before the Runtime waits for in-flight AgentPort calls.
         agent->bindLifetime(scope.cancellation());
@@ -465,32 +466,29 @@ Task publishAgent(pr::Context context)
     if (!query.hasValue()) return pr::failedTask(query.error());
     auto read = context.inject(optionalPreset(agent, workspaceReadToolKey, &Agent::bindWorkspaceRead));
     if (!read.hasValue()) return pr::failedTask(read.error());
-    pr::Runtime workflow([agent](pr::Context ctx) {
-        const auto gateway = ctx.consume<WorkflowMaterialPort>({workflowMaterialKey});
-        if (!gateway.hasValue()) return pr::failedTask(gateway.error());
-        const auto receipts = ctx.consume<ActionReceiptPort>({actionReceiptsKey});
-        if (!receipts.hasValue()) return pr::failedTask(receipts.error());
-        auto binding = ctx.effect([agent, gateway = gateway.value(), receipts = receipts.value()](pr::EffectSetupContext setup) {
+    auto attached = pr::whenServices(context, [agent](pr::Context ctx, pr::ServiceRef<WorkflowMaterialPort> gateway,
+                                                      pr::ServiceRef<ActionReceiptPort> receipts) {
+        auto binding = ctx.effect([agent, gateway, receipts](pr::EffectSetupContext setup) {
             agent->bindWorkflow({gateway, receipts, setup.cancellation()});
             auto cleanup = setup.addCleanup([agent] { agent->unbindWorkflow(); return pr::completedTask(); });
             return cleanup.hasValue() ? pr::completedTask() : pr::failedTask(cleanup.error());
         }, "agent.material-workflow");
         return binding.hasValue() ? binding.value().ready() : pr::failedTask(binding.error());
-    }, {pr::ServiceRequirement::of<WorkflowMaterialPort>({workflowMaterialKey}),
-        pr::ServiceRequirement::of<ActionReceiptPort>({actionReceiptsKey})});
-    auto attached = context.inject(workflow);
+    }, pr::ServiceInput<WorkflowMaterialPort>{{workflowMaterialKey}},
+       pr::ServiceInput<ActionReceiptPort>{{actionReceiptsKey}});
     return attached.hasValue() ? pr::completedTask() : pr::failedTask(attached.error());
 }
 }
 
+/** @brief 根实例只持有子实例，各能力随自身依赖独立启停。 */
 plugin_runtime::Task<void> activateAgent(plugin_runtime::Context context)
 {
     using namespace plugin_runtime;
     using namespace loom_ai::ports;
-    Runtime runtime(publishAgent,
-        {ServiceRequirement::of<ModelPort>({modelKey}), ServiceRequirement::of<HarnessPort>({harnessKey})},
+    auto runtime = definePlugin(
         {ServiceOutput::of<AgentPort>({agentKey}), ServiceOutput::of<AgentPresetPort>({agentPresetsKey}),
-         ServiceOutput::of<AgentPresetPoliciesPort>({agentPresetPoliciesKey})});
+         ServiceOutput::of<AgentPresetPoliciesPort>({agentPresetPoliciesKey})},
+        publishAgent, ServiceInput<ModelPort>{{modelKey}}, ServiceInput<HarnessPort>{{harnessKey}});
     const auto child = context.inject(runtime, context.config());
     if (!child.hasValue()) return failedTask(child.error());
     const auto goals = context.inject(goalRoundRuntime());
