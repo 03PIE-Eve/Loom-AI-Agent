@@ -1,3 +1,8 @@
+find_package(PluginRuntime 1.0.0 EXACT CONFIG REQUIRED COMPONENTS Testing)
+add_executable(loom_ai_agent_lifecycle_tests agent_lifecycle.cpp)
+target_link_libraries(loom_ai_agent_lifecycle_tests PRIVATE loom_ai_agent_service PluginRuntime::Testing)
+add_test(NAME loom_ai.agent_lifecycle COMMAND loom_ai_agent_lifecycle_tests)
+
 add_executable(loom_ai_agent_cleanup_tests local_data_uninstall.cpp)
 target_link_libraries(loom_ai_agent_cleanup_tests PRIVATE loom_ai_agent_service PluginRuntime::Qt loom_ai_agent_sqlite)
 add_test(NAME loom_ai.agent_cleanup COMMAND loom_ai_agent_cleanup_tests)

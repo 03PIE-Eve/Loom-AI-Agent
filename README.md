@@ -1,6 +1,6 @@
 # Loom AI Agent
 
-Agent orchestrates conversation turns with Wuwe. [Session](https://github.com/03PIE-Eve/Loom-AI-Session) admits runs, publishes the scoped model ports and saves public history. LLM performs individual model requests. [Harness](https://github.com/03PIE-Eve/Loom-AI-Harness) handles approvals, tool dispatch and receipts. Agent lists Harness as a required companion in [package.json](package.json).
+Agent orchestrates conversation turns with Wuwe. [Session](https://github.com/03PIE-Eve/Loom-AI-Session) admits runs, publishes the scoped model ports and saves public history. LLM performs individual model requests. [Harness](https://github.com/03PIE-Eve/Loom-AI-Harness) handles approvals, tool dispatch and receipts. Agent requires Harness in the range `[0.18.0, 0.19.0)` declared in [package.json](package.json).
 
 ## Optional platform actions
 
@@ -100,11 +100,15 @@ The “自动选择技能” preset asks the model to answer the current message
 
 ## Distribution
 
-Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.1.0 exactly. Restart the workbench to activate an update. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+Agent 0.26.0 and Harness 0.18.0 target Loom 2.2.0. Keep Agent 0.25.0 with Harness 0.17.0 on Loom 2.1.0. Back up the workspace and plugin data before switching workbench versions.
+
+Build against Workbench SDK 2.2.0 (contract 9), PluginRuntime 1.0.0 and LoomAiContracts 3.2.0 exactly. Restart the workbench to activate an update. Its Qt plugin ID is `loom.ai.agent`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release
 cmake --build --preset msvc-release
-ctest --preset msvc-release
+ctest --preset msvc-release --no-tests=error -R '^loom_ai\.agent_lifecycle$'
 cmake --build --preset msvc-release --target loom_ai_agent_package
 ```
+
+The focused check exercises startup with dependencies absent, shutdown, and remount without a model. Run the full Agent suite separately with `ctest --preset msvc-release` when validating model interactions.

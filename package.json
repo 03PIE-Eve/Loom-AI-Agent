@@ -19,8 +19,8 @@
       "moduleId": "org.loom.ai.harness",
       "repository": "https://github.com/03PIE-Eve/Loom-AI-Harness",
       "repositoryId": 1489709342,
-      "minVersion": "0.17.0",
-      "maxVersion": "0.18.0",
+      "minVersion": "0.18.0",
+      "maxVersion": "0.19.0",
       "optional": false
     }
   ]
