@@ -1,3 +1,7 @@
+/**
+ * @file skills_tests.cpp
+ * @brief 验证技能包目录隔离、服务生命周期与路由。
+ */
 #include "service.hpp"
 #include "skills_catalog.hpp"
 #include <loom_ai/agent_presets.hpp>
@@ -15,12 +19,7 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <algorithm>
-#include <cstring>
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <winioctl.h>
+#include "directory_junction.hpp"
 
 namespace sk = loom_ai::skills;
 namespace pr = plugin_runtime;
@@ -28,12 +27,14 @@ namespace fs = std::filesystem;
 using namespace loom_ai::ports;
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
 namespace {
+/** @brief 完整写入清单或指令，允许覆盖以模拟重新扫描。 */
 void write(const QString& name, const QByteArray& bytes)
 {
     QFile f(name);
     CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(bytes) == bytes.size());
 }
 
+/** @brief 在独立子目录构造带内容摘要与依赖关系的技能包。 */
 void package(const QString& root, const QString& folder, const QString& id, QByteArray body,
              QJsonObject requirements = {}, QString path = "SKILL.md", QString kind = "instructions", QString version = "1.2.3")
 {
@@ -47,10 +48,12 @@ void package(const QString& root, const QString& folder, const QString& id, QByt
     write(dir.filePath("skill.json"), QJsonDocument(manifest).toJson(QJsonDocument::Compact));
     write(dir.filePath("SKILL.md"), body);
 }
+/** @brief 构造依赖指定技能首个主版本的清单片段。 */
 QJsonObject depends(const QString& id)
 {
     return {{"skills", QJsonArray{QJsonObject{{"id", id}, {"version", "^1.0.0"}}}}};
 }
+/** @brief 查找已发布的技能，返回值借用目录快照。 */
 const sk::Catalog::Entry& entry(const sk::Catalog& catalog, const std::string& id)
 {
     const auto it = std::find_if(catalog.entries.begin(), catalog.entries.end(),
@@ -58,38 +61,14 @@ const sk::Catalog::Entry& entry(const sk::Catalog& catalog, const std::string& i
     CHECK(it != catalog.entries.end());
     return *it;
 }
+/** @brief 按技能身份、版本与指令计算预设标识。 */
 QString token(const sk::Projection& p)
 {
     return skillPresetId(QString::fromStdString(p.id), QString::fromStdString(p.version),
                          QString::fromStdString(p.activationHex), QString::fromStdString(p.instructions));
 }
-// A local mount-point reparse record works on NTFS without symlink privileges.
-void junction(const QString& path, const QString& destination)
-{
-    CHECK(QDir().mkdir(path));
-    const auto native = QDir::toNativeSeparators(destination);
-    const auto target = QStringLiteral("\\??\\") + native;
-    const WORD subBytes = WORD(target.size() * 2), printBytes = WORD(native.size() * 2);
-    struct Header {
-        DWORD tag;
-        WORD length, reserved, subOffset, subLength, printOffset, printLength;
-    } header{IO_REPARSE_TAG_MOUNT_POINT, WORD(8 + subBytes + printBytes + 4), 0, 0, subBytes,
-             WORD(subBytes + 2), printBytes};
-    static_assert(sizeof(Header) == 16);
-    QByteArray buffer(int(header.length) + 8, '\0');
-    std::memcpy(buffer.data(), &header, sizeof(header));
-    std::memcpy(buffer.data() + sizeof(header), target.utf16(), subBytes);
-    std::memcpy(buffer.data() + sizeof(header) + header.printOffset, native.utf16(), printBytes);
-    const auto handle = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    CHECK(handle != INVALID_HANDLE_VALUE);
-    DWORD ignored = 0;
-    const auto ok = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.data(), DWORD(buffer.size()),
-                                    nullptr, 0, &ignored, nullptr);
-    CloseHandle(handle);
-    CHECK(ok);
-}
 
+/** @brief 校验技能包发现、快照稳定性以及越界路径和链接的拒绝行为。 */
 void packages()
 {
     QTemporaryDir tmp;
@@ -134,7 +113,7 @@ void packages()
     CHECK(elsewhere.isValid());
     package(elsewhere.path(), "foreign", "foreign", "outside configured skillsDir");
     const auto link = tmp.filePath("linked-package");
-    junction(link, elsewhere.filePath("foreign"));
+    CHECK(loom_ai::test::createDirectoryJunction(link, elsewhere.filePath("foreign")));
     auto refused = sk::loadCatalog(root);
     CHECK(sk::loadCatalog(fs::path(link.toStdWString())).entries.size() == 1);
     CHECK(RemoveDirectoryW(reinterpret_cast<LPCWSTR>(link.utf16())));
@@ -145,6 +124,7 @@ void packages()
     CHECK(sk::loadCatalog(root).entries.size() == 1 && sk::loadCatalog("relative").entries.size() == 1);
 }
 
+/** @brief 驱动 Qt 事件循环直到异步条件满足，超时视为失败。 */
 template<class F> void wait(F ready)
 {
     QElapsedTimer elapsed;
@@ -155,6 +135,7 @@ template<class F> void wait(F ready)
     }
     CHECK(ready());
 }
+/** @brief 记录技能调用和误走普通入口的次数，允许停用期间延后返回。 */
 class Gateway final : public ModelPort, public HarnessPort, public SkillModelPort {
 public:
     mutable int other = 0;
@@ -162,10 +143,15 @@ public:
     pr::Promise<void> gate;
     pr::CancellationToken cancel;
     Delta delta;
+    /** @brief 记录意外的普通模型调用。 */
     Task generate(ModelStep, Delta, std::shared_ptr<ModelReply>) override { ++other; return pr::completedTask(); }
+    /** @brief 记录工具枚举并返回空集。 */
     QVector<ToolDescription> tools() const override { ++other; return {}; }
+    /** @brief 记录意外的工具执行。 */
     Task execute(const RunInput&, ToolAction, Update, std::shared_ptr<ToolReply>) override { ++other; return pr::completedTask(); }
+    /** @brief 拒绝问答回调并记录误调用。 */
     bool answer(const QString&, const QString&, bool) override { ++other; return false; }
+    /** @brief 核对获准的指令，按运行标识模拟成功、拒绝或挂起。 */
     Task generateWithSkill(QString run, QString id, QString instructions, pr::CancellationToken stopped,
                            Delta stream, std::shared_ptr<AgentReply> reply) override
     {
@@ -179,6 +165,7 @@ public:
         return pr::completedTask();
     }
 };
+/** @brief 验证技能启用、拒绝及停用后丢弃迟到输出。 */
 void service()
 {
     QTemporaryDir tmp;
@@ -264,6 +251,7 @@ void service()
     CHECK(close.tryResult()->value().quiescent && scheduler->close().hasValue());
 }
 
+/** @brief 模拟模型选择技能和应用已校验预设两个阶段。 */
 struct Router final : SkillRoutingPort {
     QVector<SkillRouteChoice> choices;
     int decisions = 0, applications = 0;
@@ -273,10 +261,12 @@ struct Router final : SkillRoutingPort {
     pr::CancellationToken choosing;
     pr::Promise<void> decisionGate;
     Delta late;
+    /** @brief 保留原调用标识和未经解析的参数构造工具调用。 */
     static QJsonObject call(const QString& name, const QString& args, const QString& id = "original-id")
     {
         return {{"id", id}, {"type", "function"}, {"function", QJsonObject{{"name", name}, {"arguments", args}}}};
     }
+    /** @brief 记录可选目录，按运行标识生成决策及异常样本。 */
     Task choose(QString run, QVector<SkillRouteChoice> catalog, pr::CancellationToken stop, Delta stream,
                 std::shared_ptr<ModelReply> out) override
     {
@@ -295,6 +285,7 @@ struct Router final : SkillRoutingPort {
         if (run == "two") out->toolCalls.append(call("skill", args, "another-id"));
         return pr::completedTask();
     }
+    /** @brief 记录最终版本与指令，模拟重复路由或停用中的迟到输出。 */
     Task apply(QString run, QString preset, QString text, pr::CancellationToken stop, Delta stream,
                std::shared_ptr<ModelReply> out) override
     {
@@ -305,6 +296,7 @@ struct Router final : SkillRoutingPort {
         return pr::completedTask();
     }
 };
+/** @brief 核对选择范围、版本约束和两阶段取消行为。 */
 void routing()
 {
     QTemporaryDir tmp;
@@ -421,6 +413,7 @@ void routing()
     CHECK(scheduler->close().hasValue());
 }
 }
+/** @brief 按参数运行目录与服务测试或单独的路由测试。 */
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
