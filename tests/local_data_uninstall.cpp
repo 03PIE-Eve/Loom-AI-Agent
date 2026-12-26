@@ -1,3 +1,7 @@
+/**
+ * @file local_data_uninstall.cpp
+ * @brief 验证卸载只清理 Agent 自有记录，保护重定向目录和其他数据。
+ */
 #include "local_data_uninstall.hpp"
 #include "coverage_review_engine.hpp"
 #include "material_workflow.hpp"
@@ -8,16 +12,14 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <sqlite3.h>
 #include <iostream>
 #include <stdexcept>
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "directory_junction.hpp"
 
 namespace {
 using namespace loom_ai;
@@ -27,18 +29,21 @@ namespace disk = delegation::receipt_detail;
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error( \
     std::string(__func__) + ':' + std::to_string(__LINE__) + ": " #condition); } while (false)
 
+/** @brief 新建样本文件，禁止覆盖已有内容。 */
 void write(const QString& path, const QByteArray& bytes)
 {
     QFile f(path);
     CHECK(f.open(QIODevice::WriteOnly | QIODevice::NewOnly) && f.write(bytes) == bytes.size());
 }
 
+/** @brief 将工作流、技能和问题日志目录编码为插件配置。 */
 QString config(const QString& workflows, const QString& questions)
 {
     return QString::fromUtf8(QJsonDocument(QJsonObject{{"workflowDir", workflows}, {"questionJournalDir", questions},
         {"skillsDir", workflows}}).toJson(QJsonDocument::Compact));
 }
 
+/** @brief 用真实资料工作流生成检查点，返回不带后缀的路径。 */
 QString material(const QString& dir)
 {
     const std::string snapshot(64, 'a');
@@ -56,6 +61,7 @@ QString material(const QString& dir)
     return QDir(dir).filePath(disk::sha256("task"));
 }
 
+/** @brief 在模型调用前中断覆盖审查，留下可识别的模板检查点。 */
 QString coverage(const QString& dir)
 {
     const QString templateId = "requirements-coverage/v1";
@@ -70,6 +76,7 @@ QString coverage(const QString& dir)
     return QDir(templates).filePath("requirements-coverage-v1/" + disk::sha256(R"(["h","run"])"));
 }
 
+/** @brief 按固定模型绑定创建团队文本回执。 */
 void team(const QString& directory, const QString& run)
 {
     using Role = TeamTextRole;
@@ -84,6 +91,7 @@ void team(const QString& directory, const QString& run)
     delegation::TeamTextReceipt receipt(directory, owner, assignments);
 }
 
+/** @brief 创建含挂起问题和可选直接答复的运行数据库。 */
 QString questionDb(const QString& directory, bool includeDirectReply = true)
 {
     CHECK(QDir().mkpath(directory));
@@ -99,6 +107,7 @@ QString questionDb(const QString& directory, bool includeDirectReply = true)
     return path;
 }
 
+/** @brief 验证文件占用时拒绝清理，释放后仅移除自有记录且允许重试。 */
 void verify()
 {
     QTemporaryDir root(QDir::tempPath() + "/a-XXXXXX");
@@ -164,6 +173,7 @@ void verify()
     CHECK(deleteAgentLocalData(profile, configs).hasValue());
 }
 
+/** @brief 拒绝多硬链接数据库、外来日志和混有用户表的数据库。 */
 void rejectLinksAndForeignFiles()
 {
     QTemporaryDir root(QDir::tempPath() + "/a-XXXXXX");
@@ -178,14 +188,6 @@ void rejectLinksAndForeignFiles()
     CHECK(!deleteAgentLocalData(profile, configs).hasValue());
     CHECK(QFile::exists(db) && QFile::exists(checkpoint + ".json") && QFile::exists(link));
     CHECK(QFile::remove(link));
-    const auto redirected = root.filePath("redirected");
-    const auto source = QDir::toNativeSeparators(target).toStdWString();
-    const auto alias = QDir::toNativeSeparators(redirected).toStdWString();
-    CHECK(CreateSymbolicLinkW(alias.c_str(), source.c_str(),
-                              SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
-    CHECK(!deleteAgentLocalData(profile, {config(redirected, redirected)}).hasValue());
-    CHECK(QFile::exists(db) && QFile::exists(checkpoint + ".json"));
-    CHECK(RemoveDirectoryW(alias.c_str()));
     write(db + "-wal", "unrelated");
     CHECK(!deleteAgentLocalData(profile, configs).hasValue());
     CHECK(QFile::exists(db) && QFile::exists(db + "-wal") && QFile::exists(checkpoint + ".json"));
@@ -199,6 +201,44 @@ void rejectLinksAndForeignFiles()
     CHECK(QFile::exists(mixed));
 }
 
+/**
+ * @brief 用可访问的真实重解析点验证清理不会沿重定向删除目标数据。
+ * 固定版发布流程只运行 agent_cleanup，须在该用例内保留符号链接断言。
+ * 仅当本地缺少创建符号链接的特权时报告该项未执行，目录联接始终必测。
+ */
+void rejectDirectoryRedirect(bool symbolicLink)
+{
+    QTemporaryDir root(QDir::tempPath() + "/a-XXXXXX");
+    CHECK(root.isValid());
+    const auto target = root.filePath("chosen");
+    const auto redirected = root.filePath("redirected");
+    const auto checkpoint = material(target) + ".json";
+    const auto db = questionDb(target);
+    const auto alias = QDir::toNativeSeparators(redirected).toStdWString();
+    if (symbolicLink) {
+        const auto source = QDir::toNativeSeparators(target).toStdWString();
+        if (!CreateSymbolicLinkW(alias.c_str(), source.c_str(),
+                                 SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+            const auto error = GetLastError();
+            if (error != ERROR_PRIVILEGE_NOT_HELD || qEnvironmentVariableIsSet("GITHUB_ACTIONS"))
+                throw std::runtime_error("CreateSymbolicLinkW: " + std::to_string(error));
+            std::cout << "SKIP directory symlink: ERROR_PRIVILEGE_NOT_HELD (1314)\n";
+            return;
+        }
+    } else {
+        CHECK(test::createDirectoryJunction(redirected, target));
+    }
+    const auto attributes = GetFileAttributesW(alias.c_str());
+    CHECK(attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT));
+    CHECK(QFile::exists(QDir(redirected).filePath(QFileInfo(db).fileName())));
+    CHECK(QFile::exists(QDir(redirected).filePath(QFileInfo(checkpoint).fileName())));
+    CHECK(!deleteAgentLocalData(root.filePath("profile"), {config(redirected, redirected)}).hasValue());
+    CHECK(RemoveDirectoryW(alias.c_str()));
+    CHECK(QFile::exists(db) && QFile::exists(checkpoint));
+    std::cout << "PASS directory " << (symbolicLink ? "symlink" : "junction") << '\n';
+}
+
+/** @brief 验证旧库中记录的归属不明确时保留整库。 */
 void legacyDatabases()
 {
     QTemporaryDir root(QDir::tempPath() + "/a-XXXXXX");
@@ -218,6 +258,7 @@ void legacyDatabases()
     }
 }
 
+/** @brief 逐个损坏自有记录，验证拒绝部分清理和修复后的重试。 */
 void rejectDamagedRecordsAndRetry()
 {
     QTemporaryDir root(QDir::tempPath() + "/a-XXXXXX");
@@ -274,6 +315,7 @@ void rejectDamagedRecordsAndRetry()
     for (const auto& path : owned) CHECK(!QFile::exists(path));
 }
 
+/** @brief 确认同名用户数据库不会被误删。 */
 void preserveUnrelatedDatabase()
 {
     QTemporaryDir root(QDir::tempPath() + "/a-XXXXXX");
@@ -290,12 +332,15 @@ void preserveUnrelatedDatabase()
 }
 }
 
+/** @brief 在独立临时目录中验证卸载路径、重解析点和恢复处理。 */
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     try {
         verify();
         rejectLinksAndForeignFiles();
+        rejectDirectoryRedirect(false);
+        rejectDirectoryRedirect(true);
         legacyDatabases();
         rejectDamagedRecordsAndRetry();
         preserveUnrelatedDatabase();
